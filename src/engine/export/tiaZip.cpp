@@ -272,7 +272,9 @@ void DivExportTIAZip::run() {
   // needs the branch pointer player (bpo), whose copy tiazip_2b_player_core.asm decodes it.
   backCommand = conf.getBool("back", false) && branchPointerOptimization;
 
-  baseDataOffset = 0xF100;
+  // dataOrigin: the address of the first data stream byte (AUDIO_DATA_OFFSET) in the player ROM.
+  // MiniPlayer.asm puts it at $F100; a layout that packs the core first must pass its real address.
+  baseDataOffset = conf.getInt("dataOrigin", 0xF100);
   blockSize = (0x10000 - baseDataOffset) * 8;
   addressBits = 15;
   addressIndexBits = jumpMapBits;
