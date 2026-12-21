@@ -3512,20 +3512,47 @@ size_t DivExportTIAZip::applyCycleLimit(String &report) {
       double excess = fc.both + margin - budget;
       if (excess <= 0) continue;
       over++;
-      // protect the costlier jump first, then the other if that is not enough
-      int order[2] = {0, 1};
-      if (fc.boundary[1] > fc.boundary[0]) { order[0] = 1; order[1] = 0; }
+      // a jump whose code is already protected (by an earlier frame of this round) is gone for free; of the
+      // others, protect one that is enough on its own and breaks the fewest copies, or else both
       bool any = false;
-      for (int j = 0; j < 2 && excess > 0; j++) {
-        int channel = order[j];
+      int fresh[2], nfresh = 0;
+      for (int channel = 0; channel < 2; channel++) {
         long code = fc.protectCode[channel];
         if (code < 0 || fc.boundary[channel] <= 0) continue;
-        auto &p = protectedCodes[base + channel];
-        if (p.insert((size_t)code).second) {
+        if (protectedCodes[base + channel].count((size_t)code)) {
+          excess -= fc.boundary[channel];
+        } else {
+          fresh[nfresh++] = channel;
+        }
+      }
+      if (excess > 0 && nfresh > 0) {
+        // copies that end on the code (each needs one more branch once it is protected)
+        auto breaks = [&](int channel) {
+          const std::vector<size_t> &cm = copyMaps[base + channel];
+          size_t code = (size_t)fc.protectCode[channel];
+          size_t n = 0;
+          for (size_t j = 0; j < cm.size(); j++) {
+            if (cm[j] == code && (j + 1 >= cm.size() || cm[j + 1] != code + 1)) n++;
+          }
+          return n;
+        };
+        int pick = -1;
+        size_t fewest = SIZE_MAX;
+        for (int j = 0; j < nfresh; j++) {
+          int channel = fresh[j];
+          if (fc.boundary[channel] < excess) continue;
+          size_t n = breaks(channel);
+          if (n < fewest) { fewest = n; pick = channel; }
+        }
+        for (int j = 0; j < nfresh; j++) {
+          int channel = fresh[j];
+          if (pick >= 0 && channel != pick) continue;
+          protectedCodes[base + channel].insert((size_t)fc.protectCode[channel]);
           added++;
           any = true;
         }
-        excess -= fc.boundary[channel];
+      } else if (excess <= 0) {
+        any = true;
       }
       if (!any) {
         stuck++;
