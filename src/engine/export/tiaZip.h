@@ -46,6 +46,8 @@ class DivExportTIAZip : public DivROMExport {
   int maxSustain;
   bool returnFF;
   bool branchPointerOptimization;
+  bool backCommand;
+  std::vector<std::vector<unsigned short>> codeNotes; // note (cx << 8 | fx) after each code, for validation
   size_t baseDataOffset;
   size_t blockSize;
   int addressBits;
@@ -129,7 +131,10 @@ class DivExportTIAZip : public DivROMExport {
     const char duration,
     const ChannelState& last,
     const int velocity,
-    std::vector<AlphaCode> &out
+    std::vector<AlphaCode> &out,
+    bool canBack = false,
+    unsigned char prevCx = 0,
+    unsigned char prevFx = 0
   );
 
   void compressCodeSequence(

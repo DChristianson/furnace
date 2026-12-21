@@ -268,6 +268,9 @@ void DivExportTIAZip::run() {
   changeFrequencyPredict = conf.getBool("changeFrequencyPredict", false);
   branchPointerOptimization = conf.getBool("bpo", false);
   branchWeight = conf.getInt("branchWeight", 13);
+  // back: add the BACK command (return to the note before the current one, then read a volume).
+  // needs the branch pointer player (bpo), whose copy tiazip_2b_player_core.asm decodes it.
+  backCommand = conf.getBool("back", false) && branchPointerOptimization;
 
   baseDataOffset = 0xF100;
   blockSize = (0x10000 - baseDataOffset) * 8;
@@ -338,7 +341,8 @@ enum CODE_TYPE {
   RETURN_LAST,     // 11 return to last jump point
   RETURN_FF,       // 12 advance to end of stream
   RETURN_NOOP,     // 13
-  VELOCITY         // 14 set velocity
+  VELOCITY,        // 14 set velocity
+  BACK             // 15 swap to the note (control, frequency) before the current one, then read a volume
 };
 
 static const std::map<CODE_TYPE, size_t> CODE_TYPE_WEIGHTS = {
@@ -356,7 +360,8 @@ static const std::map<CODE_TYPE, size_t> CODE_TYPE_WEIGHTS = {
   {RETURN_LAST, 4},
   {RETURN_FF, 4},
   {RETURN_NOOP, 0},
-  {VELOCITY, 5}
+  {VELOCITY, 5},
+  {BACK, 4}
 };
 
 enum CHANGE_STATE {
@@ -397,6 +402,11 @@ AlphaCode CODE_VELOCITY(int velocity) {
   return (AlphaCode) ((AlphaCode) VELOCITY << 56 | (velocity & 0xff));
 }
 
+// BACK holds only the volume (same place as in a write), not the note: that lets different note pairs match
+AlphaCode CODE_BACK(unsigned char vx) {
+  return (AlphaCode) ((AlphaCode) BACK << 56 | (AlphaCode) vx << 8);
+}
+
 // Fixed codes
 const AlphaCode CODE_STOP = ((AlphaCode) STOP) << 56;
 const AlphaCode CODE_WRITE_REGISTERS_MASK = 0xffff00ff00ff0000;
@@ -413,6 +423,7 @@ const AlphaCode CODE_VOL_DEC = ((AlphaCode) VOL_DEC) << 56;
 const AlphaCode CODE_PAUSE_0 = ((AlphaCode) PAUSE) << 56;
 const AlphaCode CODE_SUSTAIN_0 = ((AlphaCode) SUSTAIN) << 56;
 const AlphaCode CODE_VELOCITY_0 = ((AlphaCode) VELOCITY) << 56;
+const AlphaCode CODE_BACK_0 = ((AlphaCode) BACK) << 56;
 const AlphaCode CODE_BRANCH_POINT = ((AlphaCode) BRANCH_POINT) << 56 | 0;
 const AlphaCode CODE_SKIP = ((AlphaCode) SKIP) << 56 | 0;
 const AlphaCode CODE_TAKE_DATA_JUMP = ((AlphaCode) TAKE_DATA_JUMP) << 56;
@@ -597,6 +608,7 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
 
   // prepare
   codeSequences.resize(e->song.subsong.size() * NUM_ZIP_CHANNELS);
+  codeNotes.resize(e->song.subsong.size() * NUM_ZIP_CHANNELS);
 
   // encode command streams
   size_t totalUncompressedSequenceSize = 0;
@@ -679,6 +691,9 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
       int intervalDuration = 0;
       ChannelState lastState(dumpSequence.initialState);
       ChannelState currentState(dumpSequence.initialState);
+      // back: the notes (control, frequency) written so far, current and the one before it
+      size_t notesWritten = 0;
+      unsigned char noteCx = 0, noteFx = 0, prevNoteCx = 0, prevNoteFx = 0;
       for (auto& n: dumpSequence.intervals) {
         intervalDuration += n.duration;
         if (intervalDuration > (*it).duration) {
@@ -696,7 +711,18 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
           logD("%d %d ACTIVATING EFFECT BIT", subsong, channel);
           currentState.registers[2] = 0x80 | (effectiveVelocity & 0x0f);
         }
-        encodeChannelStateCodes(currentState, n.duration, lastState, effectiveVelocity, codeSequence);
+        // BACK only after two notes since the start of the song, so state left over from a loop is never used
+        bool canBack = backCommand && notesWritten >= 2;
+        encodeChannelStateCodes(currentState, n.duration, lastState, effectiveVelocity, codeSequence, canBack, prevNoteCx, prevNoteFx);
+        // the note each code must leave playing, for validateBitstreams
+        codeNotes[subsong * NUM_ZIP_CHANNELS + channel].resize(codeSequence.size(), (currentState.registers[0] << 8) | currentState.registers[1]);
+        if (currentState.registers[0] != lastState.registers[0] || currentState.registers[1] != lastState.registers[1]) {
+          prevNoteCx = noteCx;
+          prevNoteFx = noteFx;
+          noteCx = currentState.registers[0];
+          noteFx = currentState.registers[1];
+          notesWritten++;
+        }
         lastState = currentState;
       }
       codeSequence.emplace_back(CODE_STOP);
@@ -1076,6 +1102,9 @@ void DivExportTIAZip::compressCodeSequence(
   size_t returnIndex = 0;
   size_t nextReadIndex = 0;
   size_t nextSpanIndex = 0;
+  // no jump taken yet: the player's return pointers then hold the stream start, where a return would
+  // skip a jump pointer that is not there, so a jump may only become a return after the first jump
+  bool returnSet = false;
   while (true) {
     assert(nextReadIndex < compressedCodeSequence.size());
     AlphaCode c = compressedCodeSequence[nextReadIndex++];
@@ -1084,6 +1113,7 @@ void DivExportTIAZip::compressCodeSequence(
       c = compressedCodeSequence[nextReadIndex++];
       size_t jumpIndex = GET_CODE_JUMP_INDEX(c);
       returnIndex = nextReadIndex;
+      returnSet = true;
       if (returnIndex >= maxIndex) {
         maxIndex = returnIndex;
       }
@@ -1107,6 +1137,7 @@ void DivExportTIAZip::compressCodeSequence(
       c = compressedCodeSequence[nextReadIndex++];
       size_t jumpIndex = GET_CODE_JUMP_INDEX(c);
       returnIndex = nextReadIndex;
+      returnSet = true;
       if (returnIndex >= maxIndex) {
         maxIndex = returnIndex;
       }
@@ -1124,12 +1155,12 @@ void DivExportTIAZip::compressCodeSequence(
       s = trackSequence[nextSpanIndex];
       assert(GET_CODE_TYPE(s) == CODE_TYPE::JUMP);
       size_t jumpIndex = GET_CODE_JUMP_INDEX(s);
-      if (jumpIndex == returnIndex) {
+      if (returnSet && jumpIndex == returnIndex) {
         trackSequence[nextSpanIndex-1] = CODE_RETURN_LAST;
         trackSequence[nextSpanIndex] = CODE_RETURN_NOOP;
         logD("rewriting to return last from %d to %d", nextReadIndex-1, returnIndex);
 
-      } else if (returnFF && jumpIndex == maxIndex) {
+      } else if (returnSet && returnFF && jumpIndex == maxIndex) {
         trackSequence[nextSpanIndex-1] = CODE_RETURN_FF;
         trackSequence[nextSpanIndex] = CODE_RETURN_NOOP;
         logD("rewriting to return front from %d to %d", nextReadIndex-1, maxIndex);
@@ -1137,6 +1168,7 @@ void DivExportTIAZip::compressCodeSequence(
       } else {
         trackPositionMap[nextSpanIndex] = nextReadIndex; // track jumps do not advance data stream
         returnIndex = nextReadIndex + 1;
+        returnSet = true;
         if (returnIndex >= maxIndex) {
           maxIndex = returnIndex;
         }
@@ -1189,6 +1221,10 @@ void DivExportTIAZip::assembleBitstreams()
           dataCommandFrequencyMap[CODE_VELOCITY_0]++;
           unsigned char velocity = GET_CODE_VELOCITY(c);
           velocityFrequencyMap[(AlphaCode)velocity]++;          
+
+        } else if (type == CODE_TYPE::BACK) {
+          dataCommandFrequencyMap[CODE_BACK_0]++;
+          volumeFrequencyMap[GET_CODE_WRITE_VX(c)]++;
 
         } else if (type == CODE_TYPE::WRITE_REGISTERS) {
           AlphaCode ac = GET_CODE_WRITE_REGISTERS_MASKED(c); 
@@ -1654,6 +1690,14 @@ Bitstream * DivExportTIAZip::assembleDatastream(
         break;
       }
 
+      case CODE_TYPE::BACK: {
+        unsigned char vx = GET_CODE_WRITE_VX(c);
+        logD("DATA %d@%08x - BACK VX %d", i, GET_ADDRESS_COMPONENTS(dataStream->position()), vx);
+        dataStream->writeBits(dataCommandCodes.at(CODE_BACK_0));
+        dataStream->writeBits(volumeCodes.at(vx));
+        break;
+      }
+
       case CODE_TYPE::JUMP: {
 
         JUMP_POINTER_TYPE jumpType = jumpTypeAssignments[i];
@@ -1750,7 +1794,9 @@ void DivExportTIAZip::writeBitstreams() {
 
   trackData->writeText(fmt::sprintf("\nAUDIO_NUM_TRACKS = %d\n", numSongs));
 
-  if (branchPointerOptimization) {
+  if (backCommand) {
+    trackData->writeText("\n#include \"cores/tiazip_2b_player_core.asm\"\n");
+  } else if (branchPointerOptimization) {
     trackData->writeText("\n#include \"cores/tiazip_2_player_core.asm\"\n");
   } else {
     trackData->writeText("\n#include \"cores/tiazip_1_player_core.asm\"\n");
@@ -2111,6 +2157,9 @@ void DivExportTIAZip::validateBitstreams() {
       size_t returnAddress = 0;
       size_t maxAddress = 0;
       unsigned char lastCx = 0;
+      // back: the player's notes. Every write of control or frequency first copies the current note to the
+      // previous one; BACK swaps them. lastCx is the current control (it picks the frequency table).
+      unsigned char lastFx = 0, prevCx = 0, prevFx = 0;
       AlphaCode lastCommand = 0;
       while (dataStream->hasBits()) {
         size_t streamPosition = dataStream->position();
@@ -2134,7 +2183,8 @@ void DivExportTIAZip::validateBitstreams() {
             unsigned char vx = volumeTree->decode(dataStream);
 
             code = CODE_WRITE_REGISTERS(cc, cx, fc, fx, vc, vx, 1);
-            lastCx = cx;
+            prevCx = lastCx; prevFx = lastFx;
+            lastCx = cx; lastFx = fx;
             break;
           }
 
@@ -2148,7 +2198,8 @@ void DivExportTIAZip::validateBitstreams() {
             unsigned char fx = mergedFrequencyTrees.at(mfc)->decode(dataStream);
 
             code = CODE_WRITE_REGISTERS(cc, cx, fc, fx, CHANGE_STATE::NOOP, 0, 1);
-            lastCx = cx;
+            prevCx = lastCx; prevFx = lastFx;
+            lastCx = cx; lastFx = fx;
             break;
           }
 
@@ -2160,6 +2211,7 @@ void DivExportTIAZip::validateBitstreams() {
             unsigned char vx = volumeTree->decode(dataStream);
 
             code = CODE_WRITE_REGISTERS(cc, cx, CHANGE_STATE::NOOP, 0, vc, vx, 1);
+            prevCx = lastCx; prevFx = lastFx;
             lastCx = cx;
             break;
           }
@@ -2170,6 +2222,7 @@ void DivExportTIAZip::validateBitstreams() {
             unsigned char cx = mergedControlTrees.at(channel)->decode(dataStream);
 
             code = CODE_WRITE_REGISTERS(cc, cx, CHANGE_STATE::NOOP, 0, CHANGE_STATE::NOOP, 0, 1);
+            prevCx = lastCx; prevFx = lastFx;
             lastCx = cx;
             break;
           }
@@ -2185,6 +2238,8 @@ void DivExportTIAZip::validateBitstreams() {
             unsigned char vx = volumeTree->decode(dataStream);
   
             code = CODE_WRITE_REGISTERS(CHANGE_STATE::NOOP, lastCx, fc, fx, vc, vx, 1);
+            prevCx = lastCx; prevFx = lastFx;
+            lastFx = fx;
             break;
           }
 
@@ -2205,6 +2260,8 @@ void DivExportTIAZip::validateBitstreams() {
             unsigned char fx = mergedFrequencyTrees.at(mfc)->decode(dataStream);
 
             code = CODE_WRITE_REGISTERS(CHANGE_STATE::NOOP, lastCx, fc, fx, CHANGE_STATE::NOOP, 0, 1);
+            prevCx = lastCx; prevFx = lastFx;
+            lastFx = fx;
             break;
           }
 
@@ -2252,6 +2309,14 @@ void DivExportTIAZip::validateBitstreams() {
             logD("seek X");
             dataStream->seek(ADDRESS_2_BITSTREAM(nextAddress));
             continue;
+          }
+
+          case CODE_BACK_0: {
+            unsigned char vx = volumeTree->decode(dataStream);
+            code = CODE_BACK(vx);
+            std::swap(lastCx, prevCx);
+            std::swap(lastFx, prevFx);
+            break;
           }
 
           case CODE_VOL_INC: {
@@ -2443,6 +2508,14 @@ void DivExportTIAZip::validateBitstreams() {
           logD("%d/%d: (%d/%d) [%d, %d] %016x ?= %016x", i, codeSequence.size(), streamPosition, dataStream->size(), returnAddress, maxAddress, code, codeToCompare);
         }
         assert(code == codeToCompare);
+        // the decoded note (current control and frequency) must be the song's
+        if (GET_CODE_TYPE(code) == CODE_TYPE::WRITE_REGISTERS || GET_CODE_TYPE(code) == CODE_TYPE::BACK) {
+          unsigned short note = codeNotes[subsong * NUM_ZIP_CHANNELS + channel][i - 1];
+          if (note != ((lastCx << 8) | lastFx)) {
+            logE("note mismatch at %d: %04x != %02x%02x", i - 1, note, lastCx, lastFx);
+          }
+          assert(note == ((lastCx << 8) | lastFx));
+        }
       }
       logD("ss %d ch %d is valid at %d/%d %d", subsong, channel, i, codeSequence.size(), dataStream->position());
       assert(i == codeSequence.size());
@@ -2775,6 +2848,8 @@ size_t DivExportTIAZip::writeCommandCodes(
       w->writeText(fmt::sprintf("\n    byte <CODE_SUSTAIN; %s", bitcode));
     } else if (type == CODE_TYPE::VELOCITY) {
       w->writeText(fmt::sprintf("\n    byte <CODE_VELOCITY; %s", bitcode));
+    } else if (type == CODE_TYPE::BACK) {
+      w->writeText(fmt::sprintf("\n    byte <CODE_BACK; %s", bitcode));
     } else if (type == CODE_TYPE::WRITE_REGISTERS) {
       if (code == CODE_WRITE_REGISTERS_001) {
         w->writeText(fmt::sprintf("\n    byte <CODE_WRITE_REGISTERS_001; %s", bitcode));
@@ -3005,7 +3080,10 @@ size_t DivExportTIAZip::encodeChannelStateCodes(
   const char duration,
   const ChannelState& last,
   const int velocity,
-  std::vector<AlphaCode> &out)
+  std::vector<AlphaCode> &out,
+  bool canBack,
+  unsigned char prevCx,
+  unsigned char prevFx)
 {
   // when duration is zero... some kind of rounding issue has happened upstream... we force to 1...
   if (duration == 0) {
@@ -3049,7 +3127,11 @@ size_t DivExportTIAZip::encodeChannelStateCodes(
   //   out.emplace_back(CODE_PAUSE(dx - 1));
   //   codesWritten++;
   // } else 
-  if (cc + fc + vc> 0) {
+  if (canBack && cc + fc > 0 && audcx == prevCx && audfx == prevFx) {
+    // the note before the current one: BACK, always with a volume
+    out.emplace_back(CODE_BACK(audvx));
+    codesWritten++;
+  } else if (cc + fc + vc> 0) {
     out.emplace_back(CODE_WRITE_REGISTERS(
       cc,
       audcx,
