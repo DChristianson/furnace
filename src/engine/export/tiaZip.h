@@ -24,6 +24,7 @@
 #include "registerDump.h"
 #include "suffixTree.h"
 #include "huffman.h"
+#include <set>
 
 const size_t NUM_ZIP_CHANNELS = 2;
 
@@ -31,6 +32,39 @@ enum JUMP_POINTER_TYPE {
   LONG,
   SHORT,
   INDEX
+};
+
+// decode-time model: what the player does to decode one code, counted by validateBitstreams.
+// calibrate.sh (tiazip experiments) fits a cycle cost to each by least squares from Stella runs.
+enum DECODE_OP {
+  OP_HSYM,      // Huffman symbols read (jsr audio_stream_read_symbol)
+  OP_HBIT,      // bits read inside Huffman symbols
+  OP_HLOAD,     // stream bytes loaded inside Huffman symbols
+  OP_FBIT,      // fixed-width bits read (read_symbol_y: jump pointers, literal frequencies)
+  OP_FLOAD,     // stream bytes loaded inside fixed-width reads
+  OP_W111, OP_W110, OP_W101, OP_W100, OP_W011, OP_W010, OP_W001,
+  OP_BACK,
+  OP_SUSTAIN,
+  OP_BRANCH,    // BRANCH_POINT command
+  OP_DJUMP,     // TAKE_DATA_JUMP command in the data stream
+  OP_STOP,      // end of song: restart and decode the first frame again
+  OP_SPAN_SKIP, OP_SPAN_DJUMP, OP_SPAN_TJUMP, OP_SPAN_RLAST, OP_SPAN_RFF,
+  OP_TAKE_LONG, OP_TAKE_SHORT, OP_TAKE_INDEX, // jump pointers taken
+  OP_SKIP_LONG, OP_SKIP_SHORT, OP_SKIP_INDEX, // jump pointers skipped (SKIP, and after every return)
+  OP_SHIFT,     // shift loop turns after a jump (bit offset of the target)
+  OP_SAVE,      // return points saved
+  OP_FFUP,      // furthest return point moved
+  OP_FREQLIT,   // literal (5-bit) frequency
+  OP_HCYC,      // cycles of the Huffman decoder loop, worked out exactly from the code tables (no byte loads)
+  OP_NOTESAVE,  // back player: a write of control or frequency first copies the note to the previous one
+  NUM_DECODE_OPS
+};
+
+struct DecodeOps {
+  int n[NUM_DECODE_OPS];
+  DecodeOps() { for (int i = 0; i < NUM_DECODE_OPS; i++) n[i] = 0; }
+  void add(const DecodeOps &o) { for (int i = 0; i < NUM_DECODE_OPS; i++) n[i] += o.n[i]; }
+  void sub(const DecodeOps &o) { for (int i = 0; i < NUM_DECODE_OPS; i++) n[i] -= o.n[i]; }
 };
 
 class DivExportTIAZip : public DivROMExport {
@@ -55,6 +89,22 @@ class DivExportTIAZip : public DivROMExport {
   bool changeControlPredict;
   bool changeFrequencyPredict;
   size_t branchWeight;
+
+  // decode-time model and limit (cycleWeights, cycleLimit)
+  std::map<String, double> cycleWeights;
+  bool cycleLimit;
+  bool writeDecodeOps;
+  std::vector<std::vector<DecodeOps>> codeBoundaryOps; // per stream, per code: ops from the code before to this command
+  std::vector<std::vector<DecodeOps>> codeOwnOps;      // per stream, per code: ops of the code itself
+  std::vector<std::vector<size_t>> copyMaps;           // per stream: leftmost copy of every code
+  std::vector<std::set<size_t>> protectedCodes;        // per stream: leftmost codes that must be followed by the next code
+  double opCycles(const DecodeOps &ops) const;
+  bool readCycleWeights(const String &path);
+  size_t applyCycleLimit(String &report);
+  void writeDecodeOpsFile();
+  void resetEncoding();
+  std::map<const HuffmanTree *, std::map<AlphaCode, int>> huffmanCycles; // per tree and symbol: OP_HCYC
+  void computeHuffmanCycles();
 
   // assembly area 
 
@@ -147,7 +197,9 @@ class DivExportTIAZip : public DivROMExport {
     const std::vector<AlphaCode>&codeSequence,
     std::vector<AlphaCode> &compressedCodeSequence,
     std::vector<AlphaCode> &trackSequence,
-    std::map<size_t, size_t> &trackPositionMap
+    std::map<size_t, size_t> &trackPositionMap,
+    const std::set<size_t> &protect,
+    std::vector<size_t> &copyMapOut
   );
 
   void validateCodeSequence(
