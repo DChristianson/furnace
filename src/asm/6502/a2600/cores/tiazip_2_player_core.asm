@@ -123,7 +123,10 @@ _audio_play_setup_loop
 
     MAC AUDIO_DECODE
 
-ADDRESS_INDEX_BITS = 5
+    IFNCONST AUDIO_JUMP_INDEX_BITS
+AUDIO_JUMP_INDEX_BITS = 5          ; the encoder's jumpMapBits, 1 to 8 (Track_data.asm sets it)
+    ENDIF
+ADDRESS_INDEX_BITS = AUDIO_JUMP_INDEX_BITS
 ADDRESS_BITS_HI = 4
 ADDRESS_BITS_LO = 8
 ADDRESS_BITS_BUF = 3
@@ -224,7 +227,7 @@ _audio_stream_read_short
             sty audio_stream_next_addr_buf
             bpl _audio_stream_read_return ; should be positive
 CODE_JUMP_INDEX:
-            ldy #%11110000
+            ldy #[$FF << [9 - ADDRESS_INDEX_BITS]] & $FF ; reads ADDRESS_INDEX_BITS bits
             jsr read_symbol_y
             sta audio_stream_buf,x
             lda AUDIO_JUMP_TABLE_LO_START,y

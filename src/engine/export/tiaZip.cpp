@@ -263,6 +263,11 @@ void DivExportTIAZip::run() {
   minSpanLength = conf.getInt("minSpanLength", 3);
   maxSustain = conf.getInt("maxSustain", 16);
   jumpMapBits = conf.getInt("jumpMapBits", 5);
+  if (jumpMapBits < 1 || jumpMapBits > 8) {
+    // the player reads an index into Y (at most 8 bits), and an index of 0 bits is no index
+    logW("tiazip: jumpMapBits %d out of range 1 to 8, using %d", jumpMapBits, jumpMapBits < 1 ? 1 : 8);
+    jumpMapBits = jumpMapBits < 1 ? 1 : 8;
+  }
   returnFF = conf.getBool("returnFF", true);
   changeControlPredict = conf.getBool("changeControlPredict", true);
   changeFrequencyPredict = conf.getBool("changeFrequencyPredict", false);
@@ -1795,6 +1800,8 @@ void DivExportTIAZip::writeBitstreams() {
   trackData->writeText(fmt::sprintf("; Author: %s\n", e->song.author));
 
   trackData->writeText(fmt::sprintf("\nAUDIO_NUM_TRACKS = %d\n", numSongs));
+  // the player reads index jump pointers of this many bits (cores: AUDIO_JUMP_INDEX_BITS, default 5)
+  trackData->writeText(fmt::sprintf("AUDIO_JUMP_INDEX_BITS = %d\n", addressIndexBits));
 
   if (backCommand) {
     trackData->writeText("\n#include \"cores/tiazip_2b_player_core.asm\"\n");
