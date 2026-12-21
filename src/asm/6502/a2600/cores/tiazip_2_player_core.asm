@@ -64,6 +64,7 @@ audio_channel_vx_0    ds 1
 audio_channel_dv_1    ds 1
 audio_channel_vx_1    ds 1
 
+audio_vars_end                   ; audio_restart_track clears audio_timer up to here
 
     ENDM
 
@@ -90,6 +91,21 @@ _audio_track_save
             sty audio_track
             rts
 audio_play_track
+            lda #0
+            sta audio_vx
+            sta audio_vx+1
+audio_restart_track
+            ; the loop (CODE_STOP) comes here too: reset all decoder state, so every pass plays like the first
+            ; zero return pointers work like the stream start: the first jump of a pass saves its own
+            ; return points, and the encoder puts no return before the first jump
+AUDIO_CLEAR_HALF = [audio_vars_end - audio_timer + 1] / 2
+            lda #0
+            ldx #AUDIO_CLEAR_HALF - 1
+_audio_play_clear_loop
+            sta audio_timer,x               ; timers, stream bit buffers, return pointers, channel state
+            sta audio_vars_end - AUDIO_CLEAR_HALF,x
+            dex
+            bpl _audio_play_clear_loop
             lda audio_track
             asl
             asl
@@ -102,20 +118,6 @@ _audio_play_setup_loop
             iny
             dex
             bpl _audio_play_setup_loop
-            ldx #3
-_audio_play_pointer_copy
-            lda audio_stream_ptr,x
-            sta audio_data_last_ptr,x
-            sta audio_data_ff_ptr,x
-            dex
-            bpl _audio_play_pointer_copy
-            lda #0
-            sta audio_timer_0
-            sta audio_timer_1
-            sta audio_data_0_buf
-            sta audio_data_1_buf
-            sta audio_vx
-            sta audio_vx+1
             rts
     ENDM
 
@@ -160,7 +162,10 @@ CODE_BRANCH_POINT:
             ldx audio_data_stream_idx
             sta command_ptr_lo
             jmp (command_ptr)
-CODE_STOP = audio_play_track
+CODE_STOP:
+            ; end of the song: restart it and decode its first frame in this frame, both channels
+            jsr audio_restart_track
+            jmp audio_update
 CODE_RETURN_FF:
             ;ldx audio_data_stream_idx
             lda audio_data_ff_lo,x
