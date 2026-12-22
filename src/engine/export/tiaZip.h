@@ -116,12 +116,16 @@ class DivExportTIAZip : public DivROMExport {
   bool searchJumpMap;   // finding 9: jump table entries only where they save bits; index bits chosen by size
   bool searchAnneal;    // finding 1: simulated annealing over which positions share a stored code
   bool searchSemantic;  // finding 3: a stored code may stand in for any code that leaves the same registers
+  bool searchSkip;      // finding 10: a branch point's pointer goes where returns do not already reach
+  bool searchSlides;    // finding 11: volume slides only for runs long enough, chosen by size
+  int slideMinSteps;    // a volume slide needs this many steps (1: every run)
   int searchMoves;      // annealing moves, in thousands, per round
   int searchRounds;     // annealing rounds
   int searchSeed;
   bool overlapMatches;  // the greedy takes overlapping matches (finding 2)
   bool assembleFixed;   // assembleSearch keeps the choices it made last time
   double searchTemp;    // starting temperature, in bits
+  double searchTempEnd; // final temperature, in bits
   double searchLatePenalty; // bits: what the annealing counts for a frame its model makes late
   int jumpMinUses;      // a jump target needs this many uses for a table entry (default 2)
   std::map<AlphaCode, size_t> lastJumpTypeCounts; // jump pointers of each type in the last assembly

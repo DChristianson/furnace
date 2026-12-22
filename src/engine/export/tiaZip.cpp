@@ -330,12 +330,16 @@ void DivExportTIAZip::run() {
   searchSustain = search && conf.getBool("searchSustain", true);
   searchJumpMap = search && conf.getBool("searchJumpMap", true);
   searchAnneal = search && conf.getBool("searchAnneal", true);
-  searchSemantic = search && conf.getBool("searchSemantic", true);
+  searchSemantic = search && conf.getBool("searchSemantic", false);
+  searchSkip = search && conf.getBool("searchSkip", true);
+  searchSlides = search && conf.getBool("searchSlides", true);
+  slideMinSteps = 1;
   searchMoves = conf.getInt("searchMoves", 100);
   searchRounds = conf.getInt("searchRounds", 2);
   searchSeed = conf.getInt("searchSeed", 1);
-  searchTemp = conf.getInt("searchTemp", 20) / 10.0;
-  searchLatePenalty = conf.getInt("searchLatePenalty", 40);
+  searchTemp = conf.getInt("searchTemp", 3) / 10.0;
+  searchTempEnd = conf.getInt("searchTempEnd", 3) / 10.0;
+  searchLatePenalty = conf.getInt("searchLatePenalty", 30);
   jumpMinUses = 2;
   assembleFixed = false;
   overlapMatches = false;
@@ -793,7 +797,7 @@ void DivExportTIAZip::buildCodeSequences(
           // }
         }
         currentState = n.state;
-        if (effectiveVelocity != 0 && effectiveVelocity >= -1 && effectiveVelocity <= 1) {
+        if (effectiveVelocity != 0 && effectiveVelocity >= -1 && effectiveVelocity <= 1 && (slideMinSteps <= 1 || (*it).numSteps() >= slideMinSteps)) {
           logD("%d %d ACTIVATING EFFECT BIT", subsong, channel);
           currentState.registers[2] = 0x80 | (effectiveVelocity & 0x0f);
         }
@@ -4097,6 +4101,47 @@ void DivExportTIAZip::labelCopyMap(
       }
     }
   }
+  if (searchSkip) {
+    // finding 10: the pointer stored at a branch point goes to the target that most often needs one, leaving out the
+    // ways a return already reaches (the player's last and furthest return points)
+    std::vector<size_t> nextRoot(n, NONE);
+    {
+      size_t next = NONE;
+      for (size_t k = n; k-- > 0; ) {
+        if (copyMap[k] != k) continue;
+        nextRoot[k] = next;
+        next = k;
+      }
+    }
+    std::vector<std::map<size_t, size_t>> need(n);
+    size_t last = NONE, mx = NONE;
+    for (size_t k = 0; k + 1 < n; k++) {
+      size_t r = copyMap[k], to = copyMap[k + 1];
+      if (skip[r] == NONE) continue;
+      if (branch[r].size() < 2) {
+        last = r;
+        if (mx == NONE || r > mx) mx = r;
+        continue;
+      }
+      if (to == fall[r]) continue;
+      bool returnable = (last != NONE && to == nextRoot[last]) || (returnFF && mx != NONE && to == nextRoot[mx]);
+      if (!returnable) need[r][to]++;
+      if (to == skip[r] || !returnable) {
+        last = r;
+        if (mx == NONE || r > mx) mx = r;
+      }
+    }
+    for (size_t r = 0; r < n; r++) {
+      if (copyMap[r] != r || skip[r] == NONE || branch[r].size() < 2) continue;
+      size_t most = 0;
+      for (auto &x : need[r]) {
+        if (x.second > most) {
+          most = x.second;
+          skip[r] = x.first;
+        }
+      }
+    }
+  }
   std::vector<size_t> labels(n, 0);
   compressedCodeSequence.clear();
   trackSequence.clear();
@@ -4945,6 +4990,18 @@ void DivExportTIAZip::annealCopyMaps() {
   std::vector<int> bestC = c;
   size_t bestBytes = greedyBytes;
   std::vector<std::set<size_t>> greedyIso = isolatedPositions, bestIso = isolatedPositions;
+  // the assembly choices go with a state (assembleSearch)
+  struct Choices {
+    std::map<AlphaCode, size_t> weights;
+    int uses, bits;
+  };
+  auto choices = [&]() { return Choices{jumpTypeWeights, jumpMinUses, jumpMapBits}; };
+  auto setChoices = [&](const Choices &x) {
+    jumpTypeWeights = x.weights;
+    jumpMinUses = x.uses;
+    jumpMapBits = addressIndexBits = x.bits;
+  };
+  Choices greedyChoices = choices(), bestChoices = greedyChoices;
   logI("tiazip search: annealing from %d bytes, %d positions, %d sealed", greedyBytes, n, (int)std::count(sealed.begin(), sealed.end(), 1));
 
   // a state made on time: late frames isolate the boundary of their jump, until none is late (changes x and
@@ -4970,6 +5027,7 @@ void DivExportTIAZip::annealCopyMaps() {
   for (int round = 0; round < searchRounds; round++) {
     // fix the assembly choices for the round
     exact(c, cycleLimit);
+    Choices roundChoices = choices();
     assembleFixed = true;
     loadCosts();
     if (cycleLimit) calibrate(c);
@@ -4977,7 +5035,7 @@ void DivExportTIAZip::annealCopyMaps() {
     size_t roundBest = SIZE_MAX;
     std::vector<int> roundC = c;
     std::vector<std::set<size_t>> roundIso = isolatedPositions;
-    double T0 = round == 0 ? searchTemp : std::min(searchTemp, 1.0);
+    double T0 = searchTemp, T1 = searchTempEnd;
     long accepted = 0;
     stored = 0;
     // the state's bytes once on time; the round keeps the best
@@ -5004,7 +5062,7 @@ void DivExportTIAZip::annealCopyMaps() {
         cur = eval(c);
         if (m == moves) break;
       }
-      double T = T0 * pow(0.7 / T0, (double)m / moves);
+      double T = T0 * pow(T1 / T0, (double)m / moves);
       d = c;
       int i = R() % n;
       int si = strm[i], e = sEnd[si];
@@ -5071,23 +5129,33 @@ void DivExportTIAZip::annealCopyMaps() {
       bestBytes = bytes;
       bestC = c;
       bestIso = isolatedPositions;
+      bestChoices = roundChoices;
     }
   }
   // the final encoding, with every assembly choice tried again: the best state, or the greedy one
   if (bestBytes >= greedyBytes) {
     bestC = greedyC;
     bestIso = greedyIso;
+    bestChoices = greedyChoices;
   }
+  // with its own choices, then with every choice tried again; the smaller
+  std::vector<int> x = bestC;
   isolatedPositions = bestIso;
   loadSealed();
-  size_t bytes = onTime(bestC);
-  if (bytes > greedyBytes) {
-    // (the assembly choices made it late somewhere, and isolating cost more than the search saved)
-    isolatedPositions = greedyIso;
+  assembleFixed = false;
+  size_t again = onTime(x);
+  std::vector<std::set<size_t>> againIso = isolatedPositions;
+  size_t bytes = again;
+  if (again > bestBytes) {
+    setChoices(bestChoices);
+    assembleFixed = true;
+    isolatedPositions = bestIso;
     loadSealed();
-    bytes = onTime(greedyC);
+    x = bestC;
+    bytes = onTime(x);
+    assembleFixed = false;
   }
-  logI("tiazip search: %d bytes (greedy %d)", bytes, greedyBytes);
+  logI("tiazip search: %d bytes (greedy %d, best %d, its choices tried again %d)", bytes, greedyBytes, bestBytes, again);
 }
 
 // plan 3: the whole search
@@ -5106,6 +5174,9 @@ void DivExportTIAZip::searchEncode() {
   }
   int bestHold = maxSustain;
   size_t best = SIZE_MAX;
+  // finding 10 is a choice: the labels with or without it
+  bool skipOn = searchSkip;
+  searchSkip = false;
   // finding 2 is a choice too: the greedy with the longest overlapping matches, or with the suffix tree's
   std::vector<bool> matchers = {false};
   if (searchPrior) matchers = {true, false};
@@ -5126,10 +5197,29 @@ void DivExportTIAZip::searchEncode() {
   }
   maxSustain = bestHold;
   overlapMatches = bestMatcher;
-  if (holds.size() > 1 || matchers.size() > 1) {
-    buildCodeSequences(alphabet, index, alphaCharWeights);
-    searchGreedy(alphabet, index, alphaCharWeights);
+  // finding 11: volume slides only for runs of this many steps or more (1: every run, as by default)
+  int bestSlides = 1;
+  if (searchSlides) {
+    for (int steps : {2, 3, 4, 6, 1000}) {
+      slideMinSteps = steps;
+      buildCodeSequences(alphabet, index, alphaCharWeights);
+      size_t bytes = searchGreedy(alphabet, index, alphaCharWeights);
+      logI("tiazip search: slides of %d steps or more: greedy %d bytes", steps, bytes);
+      if (bytes < best) {
+        best = bytes;
+        bestSlides = steps;
+      }
+    }
   }
+  slideMinSteps = bestSlides;
+  buildCodeSequences(alphabet, index, alphaCharWeights);
+  if (skipOn) {
+    searchSkip = true;
+    size_t bytes = searchGreedy(alphabet, index, alphaCharWeights);
+    logI("tiazip search: branch pointers by need: greedy %d bytes", bytes);
+    searchSkip = bytes < best;
+  }
+  searchGreedy(alphabet, index, alphaCharWeights);
   // the greedy's protected codes, as sealed positions
   // (only those that are stored, and that hold: a frame the greedy could not help has one that does not)
   sealedPositions.assign(codeSequences.size(), std::set<size_t>());
@@ -5150,5 +5240,5 @@ void DivExportTIAZip::searchEncode() {
   }
   tiaZipQuiet = false;
   double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  logI("tiazip search: holds up to %d, %s matches, jump table %d bits (%d uses or more), %d bytes, %.1f seconds", maxSustain, overlapMatches ? "overlapping" : "tree", jumpMapBits, jumpMinUses, totalBytes(), seconds);
+  logI("tiazip search: holds up to %d, slides of %d steps or more, %s matches, branch pointers %s, jump table %d bits (%d uses or more), %d bytes, %.1f seconds", maxSustain, slideMinSteps, overlapMatches ? "overlapping" : "tree", searchSkip ? "by need" : "by frequency", jumpMapBits, jumpMinUses, totalBytes(), seconds);
 }
