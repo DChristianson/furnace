@@ -1211,6 +1211,11 @@ if (WITH_LOCALE)
   endif()
 endif()
 
+# tiazip's search (search=true) anneals for minutes: optimize it in every build type
+if (NOT MSVC)
+  set_source_files_properties(src/engine/export/tiaZip.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+endif()
+
 set(USED_SOURCES ${ENGINE_SOURCES} ${AUDIO_SOURCES} ${CLI_SOURCES} src/main.cpp)
 
 if (USE_BACKWARD)
