@@ -1932,8 +1932,172 @@ Bitstream * DivExportTIAZip::assembleDatastream(
   return dataStream;
 }
 
+// the codebook tables (CODEBOOK_FIRST_VALUES, CODEBOOK_LENGTHS, CODEBOOK_CODES) written to w; returns their bytes.
+// writeBitstreams writes them and totalBytes counts them, both through here
+size_t DivExportTIAZip::writeCodebookTables(SafeWriter *w) {
+  size_t total = 0;
+  w->writeText(fmt::sprintf("\nCODEBOOK_FIRST_VALUES"));
+  total += writeCodebookFirstValues(
+    w, 
+    "audio_decode_command",
+    dataCommandCodebook,
+    dataCommandCodes
+  );
+  total += writeCodebookFirstValues(
+    w,
+    "audio_decode_span",
+    trackCommandCodebook,
+    trackCommandCodes
+  );
+  // total += writeCodebookFirstValues(w, "audio_decode_control", controlCodebook, controlCodes);
+  for (auto &x : mergedControlCodebooks) {
+    logD("writing first values for %d", x.first);
+    total += writeCodebookFirstValues(
+      w,
+      fmt::sprintf("audio_decode_control_%d", x.first).c_str(),
+      x.second,
+      mergedControlCodes[x.first]
+    );
+  }
+  // total += writeCodebookFirstValues(w, "audio_decode_frequency", frequencyCodebook, frequencyCodeIndex);
+  for (auto &x : mergedFrequencyCodebooks) {
+    logD("writing first values for %d", x.first);
+    // KLUDGE: tryna block low weight low value business
+    if (compressionLevel > 2 && x.first == 0) {
+      logD("short circuit compression level 3+");
+      w->writeText("\naudio_decode_control_0_frequency_FIRST_VALUES = 0");
+      continue;
+    }
+    total += writeCodebookFirstValues(
+      w,
+      fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
+      x.second,
+      mergedFrequencyCodes[x.first]
+    );
+  }
+  total += writeCodebookFirstValues(w, "audio_decode_volume", volumeCodebook, volumeCodes);
+  total += writeCodebookFirstValues(w, "audio_decode_duration", durationCodebook, durationCodes);
+  total += writeCodebookFirstValues(w, "audio_decode_velocity", velocityCodebook, velocityCodes);
+  total += writeCodebookFirstValues(w, "audio_decode_jump", jumpTypeCodebook, jumpTypeCodes);
+
+  // BUGBUG: disable
+  // // write control and decoder tables
+  // w->writeText(fmt::sprintf("\nCODEBOOK_LAST_VALUES"));
+  // total += writeCodebookLastValues(
+  //   w, 
+  //   "audio_decode_command",
+  //   dataCommandCodebook,
+  //   dataCommandCodes
+  // );
+  // total += writeCodebookLastValues(
+  //   w,
+  //   "audio_decode_span",
+  //   trackCommandCodebook,
+  //   trackCommandCodes
+  // );
+  // total += writeCodebookLastValues(w, "audio_decode_control", controlCodebook, controlCodes);
+  // // total += writeCodebookLastValues(w, "audio_decode_frequency", frequencyCodebook, frequencyCodeIndex);
+  // for (auto &x : mergedFrequencyCodebooks) {
+  //   total += writeCodebookLastValues(
+  //     w,
+  //     fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
+  //     x.second,
+  //     mergedFrequencyCodes[x.first]
+  //   );
+  // }
+  // total += writeCodebookLastValues(w, "audio_decode_volume", volumeCodebook, volumeCodes);
+  // total += writeCodebookLastValues(w, "audio_decode_duration", durationCodebook, durationCodes);
+  // total += writeCodebookLastValues(w, "audio_decode_velocity", velocityCodebook, velocityCodes);
+
+
+  // write length tables
+  w->writeText(fmt::sprintf("\nCODEBOOK_LENGTHS"));
+  size_t codebookTotal = 0;
+  total += writeCodebookLengths(
+    w, 
+    "audio_decode_command",
+    dataCommandCodebook,
+    codebookTotal
+  );
+  total += writeCodebookLengths(
+    w,
+    "audio_decode_span",
+    trackCommandCodebook,
+    codebookTotal
+  );
+  //total += writeCodebookLengths(w, "audio_decode_control", controlCodebook, codebookTotal);
+  for (auto &x : mergedControlCodebooks) {
+    total += writeCodebookLengths(
+      w,
+      fmt::sprintf("audio_decode_control_%d", x.first).c_str(),
+      x.second,
+      codebookTotal
+    );
+  }
+  for (auto &x : mergedFrequencyCodebooks) {
+    // KLUDGE: tryna block low weight low value business
+    if (compressionLevel > 2 && x.first == 0) {
+      continue;
+    }
+    total += writeCodebookLengths(
+      w,
+      fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
+      x.second,
+      codebookTotal
+    );
+  }
+  total += writeCodebookLengths(w, "audio_decode_volume", volumeCodebook, codebookTotal);
+  total += writeCodebookLengths(w, "audio_decode_duration", durationCodebook, codebookTotal);
+  total += writeCodebookLengths(w, "audio_decode_velocity", velocityCodebook, codebookTotal);
+  total += writeCodebookLengths(w, "audio_decode_jump", jumpTypeCodebook, codebookTotal);
+
+  // codes
+  w->writeText(fmt::sprintf("\nCODEBOOK_CODES"));
+  total += writeCommandCodes(
+    w,
+    "audio_decode_command",
+    dataCommandCodebook, 
+    dataCommandCodes
+  );
+  total += writeCommandCodes(
+    w,
+    "audio_decode_span",
+    trackCommandCodebook,
+    trackCommandCodes
+  );
+  // total += writeDataCodes(w, "audio_decode_control", controlCodebook, controlCodes);
+  for (auto &x : mergedControlCodebooks) {
+    total += writeDataCodes(
+      w,
+      fmt::sprintf("audio_decode_control_%d", x.first).c_str(),
+      x.second,
+      mergedControlCodes[x.first]
+    );
+  }
+  // total += writeDataCodes(w, "audio_decode_frequency", frequencyCodebook, frequencyCodeIndex);
+  for (auto &x : mergedFrequencyCodebooks) {
+    // KLUDGE: tryna block low weight low value business
+    if (compressionLevel > 2 && x.first == 0) {
+      continue;
+    }
+    total += writeDataCodes(
+      w,
+      fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
+      x.second,
+      mergedFrequencyCodes[x.first]
+    );
+  }
+  total += writeDataCodes(w, "audio_decode_volume", volumeCodebook, volumeCodes);
+  total += writeDataCodes(w, "audio_decode_duration", durationCodebook, durationCodes);
+  total += writeDataCodes(w, "audio_decode_velocity", velocityCodebook, velocityCodes);
+  total += writeJumpCodes(w, "audio_decode_jump", jumpTypeCodebook, jumpTypeCodes);
+  return total;
+}
+
 void DivExportTIAZip::writeBitstreams() {
 
+  // the search scores by totalBytes: it must count what is written here
+  size_t expectedBytes = totalBytes();
   size_t totalCompressedBytes = 0;
 
   size_t numSongs = e->song.subsong.size();
@@ -2036,161 +2200,7 @@ void DivExportTIAZip::writeBitstreams() {
   }
 
   // write control and decoder tables
-  trackData->writeText(fmt::sprintf("\nCODEBOOK_FIRST_VALUES"));
-  totalCompressedBytes += writeCodebookFirstValues(
-    trackData, 
-    "audio_decode_command",
-    dataCommandCodebook,
-    dataCommandCodes
-  );
-  totalCompressedBytes += writeCodebookFirstValues(
-    trackData,
-    "audio_decode_span",
-    trackCommandCodebook,
-    trackCommandCodes
-  );
-  // totalCompressedBytes += writeCodebookFirstValues(trackData, "audio_decode_control", controlCodebook, controlCodes);
-  for (auto &x : mergedControlCodebooks) {
-    logD("writing first values for %d", x.first);
-    totalCompressedBytes += writeCodebookFirstValues(
-      trackData,
-      fmt::sprintf("audio_decode_control_%d", x.first).c_str(),
-      x.second,
-      mergedControlCodes[x.first]
-    );
-  }
-  // totalCompressedBytes += writeCodebookFirstValues(trackData, "audio_decode_frequency", frequencyCodebook, frequencyCodeIndex);
-  for (auto &x : mergedFrequencyCodebooks) {
-    logD("writing first values for %d", x.first);
-    // KLUDGE: tryna block low weight low value business
-    if (compressionLevel > 2 && x.first == 0) {
-      logD("short circuit compression level 3+");
-      trackData->writeText("\naudio_decode_control_0_frequency_FIRST_VALUES = 0");
-      continue;
-    }
-    totalCompressedBytes += writeCodebookFirstValues(
-      trackData,
-      fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
-      x.second,
-      mergedFrequencyCodes[x.first]
-    );
-  }
-  totalCompressedBytes += writeCodebookFirstValues(trackData, "audio_decode_volume", volumeCodebook, volumeCodes);
-  totalCompressedBytes += writeCodebookFirstValues(trackData, "audio_decode_duration", durationCodebook, durationCodes);
-  totalCompressedBytes += writeCodebookFirstValues(trackData, "audio_decode_velocity", velocityCodebook, velocityCodes);
-  totalCompressedBytes += writeCodebookFirstValues(trackData, "audio_decode_jump", jumpTypeCodebook, jumpTypeCodes);
-
-  // BUGBUG: disable
-  // // write control and decoder tables
-  // trackData->writeText(fmt::sprintf("\nCODEBOOK_LAST_VALUES"));
-  // totalCompressedBytes += writeCodebookLastValues(
-  //   trackData, 
-  //   "audio_decode_command",
-  //   dataCommandCodebook,
-  //   dataCommandCodes
-  // );
-  // totalCompressedBytes += writeCodebookLastValues(
-  //   trackData,
-  //   "audio_decode_span",
-  //   trackCommandCodebook,
-  //   trackCommandCodes
-  // );
-  // totalCompressedBytes += writeCodebookLastValues(trackData, "audio_decode_control", controlCodebook, controlCodes);
-  // // totalCompressedBytes += writeCodebookLastValues(trackData, "audio_decode_frequency", frequencyCodebook, frequencyCodeIndex);
-  // for (auto &x : mergedFrequencyCodebooks) {
-  //   totalCompressedBytes += writeCodebookLastValues(
-  //     trackData,
-  //     fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
-  //     x.second,
-  //     mergedFrequencyCodes[x.first]
-  //   );
-  // }
-  // totalCompressedBytes += writeCodebookLastValues(trackData, "audio_decode_volume", volumeCodebook, volumeCodes);
-  // totalCompressedBytes += writeCodebookLastValues(trackData, "audio_decode_duration", durationCodebook, durationCodes);
-  // totalCompressedBytes += writeCodebookLastValues(trackData, "audio_decode_velocity", velocityCodebook, velocityCodes);
-
-
-  // write length tables
-  trackData->writeText(fmt::sprintf("\nCODEBOOK_LENGTHS"));
-  size_t codebookTotal = 0;
-  totalCompressedBytes += writeCodebookLengths(
-    trackData, 
-    "audio_decode_command",
-    dataCommandCodebook,
-    codebookTotal
-  );
-  totalCompressedBytes += writeCodebookLengths(
-    trackData,
-    "audio_decode_span",
-    trackCommandCodebook,
-    codebookTotal
-  );
-  //totalCompressedBytes += writeCodebookLengths(trackData, "audio_decode_control", controlCodebook, codebookTotal);
-  for (auto &x : mergedControlCodebooks) {
-    totalCompressedBytes += writeCodebookLengths(
-      trackData,
-      fmt::sprintf("audio_decode_control_%d", x.first).c_str(),
-      x.second,
-      codebookTotal
-    );
-  }
-  for (auto &x : mergedFrequencyCodebooks) {
-    // KLUDGE: tryna block low weight low value business
-    if (compressionLevel > 2 && x.first == 0) {
-      continue;
-    }
-    totalCompressedBytes += writeCodebookLengths(
-      trackData,
-      fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
-      x.second,
-      codebookTotal
-    );
-  }
-  totalCompressedBytes += writeCodebookLengths(trackData, "audio_decode_volume", volumeCodebook, codebookTotal);
-  totalCompressedBytes += writeCodebookLengths(trackData, "audio_decode_duration", durationCodebook, codebookTotal);
-  totalCompressedBytes += writeCodebookLengths(trackData, "audio_decode_velocity", velocityCodebook, codebookTotal);
-  totalCompressedBytes += writeCodebookLengths(trackData, "audio_decode_jump", jumpTypeCodebook, codebookTotal);
-
-  // codes
-  trackData->writeText(fmt::sprintf("\nCODEBOOK_CODES"));
-  totalCompressedBytes += writeCommandCodes(
-    trackData,
-    "audio_decode_command",
-    dataCommandCodebook, 
-    dataCommandCodes
-  );
-  totalCompressedBytes += writeCommandCodes(
-    trackData,
-    "audio_decode_span",
-    trackCommandCodebook,
-    trackCommandCodes
-  );
-  // totalCompressedBytes += writeDataCodes(trackData, "audio_decode_control", controlCodebook, controlCodes);
-  for (auto &x : mergedControlCodebooks) {
-    totalCompressedBytes += writeDataCodes(
-      trackData,
-      fmt::sprintf("audio_decode_control_%d", x.first).c_str(),
-      x.second,
-      mergedControlCodes[x.first]
-    );
-  }
-  // totalCompressedBytes += writeDataCodes(trackData, "audio_decode_frequency", frequencyCodebook, frequencyCodeIndex);
-  for (auto &x : mergedFrequencyCodebooks) {
-    // KLUDGE: tryna block low weight low value business
-    if (compressionLevel > 2 && x.first == 0) {
-      continue;
-    }
-    totalCompressedBytes += writeDataCodes(
-      trackData,
-      fmt::sprintf("audio_decode_control_%d_frequency", x.first).c_str(),
-      x.second,
-      mergedFrequencyCodes[x.first]
-    );
-  }
-  totalCompressedBytes += writeDataCodes(trackData, "audio_decode_volume", volumeCodebook, volumeCodes);
-  totalCompressedBytes += writeDataCodes(trackData, "audio_decode_duration", durationCodebook, durationCodes);
-  totalCompressedBytes += writeDataCodes(trackData, "audio_decode_velocity", velocityCodebook, velocityCodes);
-  totalCompressedBytes += writeJumpCodes(trackData, "audio_decode_jump", jumpTypeCodebook, jumpTypeCodes);
+  totalCompressedBytes += writeCodebookTables(trackData);
 
   // macros
   writeCodebookMacro(
@@ -2291,6 +2301,9 @@ void DivExportTIAZip::writeBitstreams() {
   trackData->writeText(fmt::sprintf("; Compressed Code Sequence Length: %d\n", totalCompressedCodeSequenceSize));
   trackData->writeText(fmt::sprintf("; Track Sequence Length: %d\n", totalTrackSequenceSize));
   trackData->writeText(fmt::sprintf("; Compressed Bytes %d\n", totalCompressedBytes));
+  if (totalCompressedBytes != expectedBytes) {
+    logE("tiazip: %d bytes written, but totalBytes counts %d", totalCompressedBytes, expectedBytes);
+  }
 
   output.push_back(DivROMExportOutput("Track_data.asm", trackData));
 
@@ -3958,46 +3971,7 @@ size_t DivExportTIAZip::totalBytes() {
   total += 2 * jumpTableAddresses.size();
   SafeWriter *w = new SafeWriter;
   w->init();
-  total += writeCodebookFirstValues(w, "a", dataCommandCodebook, dataCommandCodes);
-  total += writeCodebookFirstValues(w, "a", trackCommandCodebook, trackCommandCodes);
-  for (auto &x : mergedControlCodebooks) {
-    total += writeCodebookFirstValues(w, "a", x.second, mergedControlCodes[x.first]);
-  }
-  for (auto &x : mergedFrequencyCodebooks) {
-    if (compressionLevel > 2 && x.first == 0) continue;
-    total += writeCodebookFirstValues(w, "a", x.second, mergedFrequencyCodes[x.first]);
-  }
-  total += writeCodebookFirstValues(w, "a", volumeCodebook, volumeCodes);
-  total += writeCodebookFirstValues(w, "a", durationCodebook, durationCodes);
-  total += writeCodebookFirstValues(w, "a", velocityCodebook, velocityCodes);
-  total += writeCodebookFirstValues(w, "a", jumpTypeCodebook, jumpTypeCodes);
-  size_t codebookTotal = 0;
-  total += writeCodebookLengths(w, "a", dataCommandCodebook, codebookTotal);
-  total += writeCodebookLengths(w, "a", trackCommandCodebook, codebookTotal);
-  for (auto &x : mergedControlCodebooks) {
-    total += writeCodebookLengths(w, "a", x.second, codebookTotal);
-  }
-  for (auto &x : mergedFrequencyCodebooks) {
-    if (compressionLevel > 2 && x.first == 0) continue;
-    total += writeCodebookLengths(w, "a", x.second, codebookTotal);
-  }
-  total += writeCodebookLengths(w, "a", volumeCodebook, codebookTotal);
-  total += writeCodebookLengths(w, "a", durationCodebook, codebookTotal);
-  total += writeCodebookLengths(w, "a", velocityCodebook, codebookTotal);
-  total += writeCodebookLengths(w, "a", jumpTypeCodebook, codebookTotal);
-  total += writeCommandCodes(w, "a", dataCommandCodebook, dataCommandCodes);
-  total += writeCommandCodes(w, "a", trackCommandCodebook, trackCommandCodes);
-  for (auto &x : mergedControlCodebooks) {
-    total += writeDataCodes(w, "a", x.second, mergedControlCodes[x.first]);
-  }
-  for (auto &x : mergedFrequencyCodebooks) {
-    if (compressionLevel > 2 && x.first == 0) continue;
-    total += writeDataCodes(w, "a", x.second, mergedFrequencyCodes[x.first]);
-  }
-  total += writeDataCodes(w, "a", volumeCodebook, volumeCodes);
-  total += writeDataCodes(w, "a", durationCodebook, durationCodes);
-  total += writeDataCodes(w, "a", velocityCodebook, velocityCodes);
-  total += writeJumpCodes(w, "a", jumpTypeCodebook, jumpTypeCodes);
+  total += writeCodebookTables(w);
   w->finish();
   delete w;
   return total;
