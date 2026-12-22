@@ -303,7 +303,7 @@ class DivExportTIAZip : public DivROMExport {
   void validateBitstreams();
 
   void writeBitstreams();
-  size_t writeCodebookTables(SafeWriter *w);
+  size_t writeCodebookTables(SafeWriter *w, bool counting);
 
   void writeWaveformHeader(SafeWriter* w, const char* key);
 

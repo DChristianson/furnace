@@ -1933,8 +1933,9 @@ Bitstream * DivExportTIAZip::assembleDatastream(
 }
 
 // the codebook tables (CODEBOOK_FIRST_VALUES, CODEBOOK_LENGTHS, CODEBOOK_CODES) written to w; returns their bytes.
-// writeBitstreams writes them and totalBytes counts them, both through here
-size_t DivExportTIAZip::writeCodebookTables(SafeWriter *w) {
+// writeBitstreams writes them and totalBytes counts them, both through here. counting (totalBytes, which the search
+// calls for every candidate) skips the debug log
+size_t DivExportTIAZip::writeCodebookTables(SafeWriter *w, bool counting) {
   size_t total = 0;
   w->writeText(fmt::sprintf("\nCODEBOOK_FIRST_VALUES"));
   total += writeCodebookFirstValues(
@@ -1951,7 +1952,7 @@ size_t DivExportTIAZip::writeCodebookTables(SafeWriter *w) {
   );
   // total += writeCodebookFirstValues(w, "audio_decode_control", controlCodebook, controlCodes);
   for (auto &x : mergedControlCodebooks) {
-    logD("writing first values for %d", x.first);
+    if (!counting) logD("writing first values for %d", x.first);
     total += writeCodebookFirstValues(
       w,
       fmt::sprintf("audio_decode_control_%d", x.first).c_str(),
@@ -1961,10 +1962,10 @@ size_t DivExportTIAZip::writeCodebookTables(SafeWriter *w) {
   }
   // total += writeCodebookFirstValues(w, "audio_decode_frequency", frequencyCodebook, frequencyCodeIndex);
   for (auto &x : mergedFrequencyCodebooks) {
-    logD("writing first values for %d", x.first);
+    if (!counting) logD("writing first values for %d", x.first);
     // KLUDGE: tryna block low weight low value business
     if (compressionLevel > 2 && x.first == 0) {
-      logD("short circuit compression level 3+");
+      if (!counting) logD("short circuit compression level 3+");
       w->writeText("\naudio_decode_control_0_frequency_FIRST_VALUES = 0");
       continue;
     }
@@ -2200,7 +2201,7 @@ void DivExportTIAZip::writeBitstreams() {
   }
 
   // write control and decoder tables
-  totalCompressedBytes += writeCodebookTables(trackData);
+  totalCompressedBytes += writeCodebookTables(trackData, false);
 
   // macros
   writeCodebookMacro(
@@ -3971,7 +3972,7 @@ size_t DivExportTIAZip::totalBytes() {
   total += 2 * jumpTableAddresses.size();
   SafeWriter *w = new SafeWriter;
   w->init();
-  total += writeCodebookTables(w);
+  total += writeCodebookTables(w, true);
   w->finish();
   delete w;
   return total;
