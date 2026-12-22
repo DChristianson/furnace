@@ -2121,6 +2121,13 @@ void DivExportTIAZip::writeBitstreams() {
 
   // the search scores by totalBytes: it must count what is written here
   size_t expectedBytes = totalBytes();
+  // the player's table decode, run on every symbol of every codebook (computeHuffmanCycles): an export the player
+  // would decode wrong fails, whether or not cycle weights are given
+  size_t undecoded = computeHuffmanCycles();
+  if (undecoded > 0) {
+    logE("tiazip: the player would not decode %d symbols of the code tables", undecoded);
+    failed = true;
+  }
   size_t totalCompressedBytes = 0;
 
   size_t numSongs = e->song.subsong.size();
@@ -3840,29 +3847,36 @@ void DivExportTIAZip::resetEncoding() {
 // CODEBOOK_LENGTHS are parallel: one label offset indexes both), and for every symbol the cycles of
 // audio_stream_read_symbol from lda #1 to rts, by running its code on the tables. Stream byte loads are left out
 // (OP_HLOAD counts them). A symbol the run does not decode to its own CODES entry gets no cycles, with a warning.
-void DivExportTIAZip::computeHuffmanCycles() {
+// Returns how many symbols the player would not decode (every symbol, if the tables are out of step): writeBitstreams
+// fails the export on any. A book of one symbol that the player loads with its own macro (lda #) has a 0-bit code
+// and is not read at all; through a table (CONTROL_TABLE, CONTROL_FREQUENCY_TABLE, the jump types) it cannot be.
+size_t DivExportTIAZip::computeHuffmanCycles() {
   huffmanCycles.clear();
   struct Book {
     const HuffmanTree *tree;
     const std::vector<CodebookEntry> *codebook;
     const std::map<AlphaCode, std::vector<bool>> *codes;
+    bool ownMacro; // writeBitstreams reads it with writeCodebookMacro (or the span's lda #<CODE_STOP)
   };
   std::vector<Book> books;
-  books.push_back({dataCommandCodeTree, &dataCommandCodebook, &dataCommandCodes});
-  books.push_back({trackCommandTree, &trackCommandCodebook, &trackCommandCodes});
+  books.push_back({dataCommandCodeTree, &dataCommandCodebook, &dataCommandCodes, true});
+  books.push_back({trackCommandTree, &trackCommandCodebook, &trackCommandCodes, true});
   for (auto &x : mergedControlCodebooks) {
-    books.push_back({mergedControlTrees[x.first], &x.second, &mergedControlCodes[x.first]});
+    books.push_back({mergedControlTrees[x.first], &x.second, &mergedControlCodes[x.first], mergedControlCodebooks.size() == 1});
   }
   for (auto &x : mergedFrequencyCodebooks) {
     if (compressionLevel > 2 && x.first == 0) {
       continue; // read as literal bits
     }
-    books.push_back({mergedFrequencyTrees[x.first], &x.second, &mergedFrequencyCodes[x.first]});
+    books.push_back({mergedFrequencyTrees[x.first], &x.second, &mergedFrequencyCodes[x.first], mergedFrequencyCodebooks.size() == 1});
   }
-  books.push_back({volumeTree, &volumeCodebook, &volumeCodes});
-  books.push_back({durationTree, &durationCodebook, &durationCodes});
-  books.push_back({velocityTree, &velocityCodebook, &velocityCodes});
-  books.push_back({jumpTypeCodeTree, &jumpTypeCodebook, &jumpTypeCodes});
+  books.push_back({volumeTree, &volumeCodebook, &volumeCodes, true});
+  books.push_back({durationTree, &durationCodebook, &durationCodes, true});
+  books.push_back({velocityTree, &velocityCodebook, &velocityCodes, true});
+  books.push_back({jumpTypeCodeTree, &jumpTypeCodebook, &jumpTypeCodes, false});
+  size_t symbols = 0;
+  for (auto &b : books) symbols += b.codebook->size();
+  size_t undecoded = 0;
 
   // the tables, as writeCodebookFirstValues, writeCodebookLengths and the CODES writers make them
   std::vector<int> first, lengths;
@@ -3909,7 +3923,7 @@ void DivExportTIAZip::computeHuffmanCycles() {
     if (currentLength > 0 && currentLength < 7) lengths.push_back(total & 0xff);
     if (first.size() != lengths.size()) {
       logW("tiazip: code tables out of step (%d first values, %d lengths)", first.size(), lengths.size());
-      return;
+      return symbols;
     }
   }
   first.push_back(0xff);
@@ -3923,7 +3937,14 @@ void DivExportTIAZip::computeHuffmanCycles() {
     auto &cycles = huffmanCycles[b.tree];
     size_t index = codesBase[bi];
     for (auto &entry : *b.codebook) {
-      if (entry.height == 0) continue;
+      if (entry.height == 0) {
+        // a 0-bit code: only a book of one symbol loaded by its own macro (lda #code) is read without a bit
+        if (!(b.ownMacro && b.codebook->size() == 1)) {
+          logW("tiazip: code %x has no bits, but the player reads its book through a table", entry.code);
+          undecoded++;
+        }
+        continue;
+      }
       size_t want = index++;
       auto it = b.codes->find(entry.code);
       if (it == b.codes->end()) continue;
@@ -3972,9 +3993,11 @@ void DivExportTIAZip::computeHuffmanCycles() {
         cycles[entry.code] = cyc;
       } else {
         logW("tiazip: decode cycles of code %x not worked out", entry.code);
+        undecoded++;
       }
     }
   }
+  return undecoded;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

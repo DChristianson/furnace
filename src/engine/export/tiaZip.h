@@ -104,7 +104,7 @@ class DivExportTIAZip : public DivROMExport {
   void writeDecodeOpsFile();
   void resetEncoding();
   std::map<const HuffmanTree *, std::map<AlphaCode, int>> huffmanCycles; // per tree and symbol: OP_HCYC
-  void computeHuffmanCycles();
+  size_t computeHuffmanCycles();
 
   // search (plan 3 of the tiazip experiments): search=true, default off. Each part can be turned off alone.
   bool search;
