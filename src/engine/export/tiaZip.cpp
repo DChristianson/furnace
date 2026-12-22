@@ -4185,12 +4185,30 @@ void DivExportTIAZip::labelCopyMap(
 // the assembly with the jump-type codes (finding 6) and the jump table (finding 9) that make the fewest bytes.
 // Every choice is tried in full; the default is always one of them.
 size_t DivExportTIAZip::assembleSearch() {
+  // a code of 0 bits (a codebook of one symbol) cannot be read by the player: such an assembly loses to any other
+  auto zeroBits = [&]() {
+    std::vector<const std::map<AlphaCode, std::vector<bool>> *> books = {&dataCommandCodes, &trackCommandCodes, &volumeCodes, &durationCodes, &velocityCodes, &jumpTypeCodes};
+    for (auto &x : mergedControlCodes) books.push_back(&x.second);
+    for (auto &x : mergedFrequencyCodes) {
+      if (!(compressionLevel > 2 && x.first == 0)) books.push_back(&x.second);
+    }
+    for (auto b : books) {
+      for (auto &c : *b) {
+        if (c.second.empty()) return true;
+      }
+    }
+    return false;
+  };
   auto trial = [&]() {
     resetEncoding();
     try {
       assembleBitstreams();
     } catch (std::out_of_range &) {
       return SIZE_MAX; // a jump type with no code
+    }
+    if (zeroBits()) {
+      logW("tiazip search: an assembly with a code of 0 bits");
+      return SIZE_MAX - 1;
     }
     return totalBytes();
   };
@@ -4407,6 +4425,11 @@ void DivExportTIAZip::computeMergedFrequenciesSearch() {
     }
     std::vector<CodebookEntry> codebook;
     std::map<AlphaCode, std::vector<bool>> codes;
+    if (merged.size() < 2) {
+      // one pitch only: its code would be 0 bits, which the player cannot read
+      memo[mask] = 1e18;
+      return 1e18;
+    }
     HuffmanTree *tree = buildHuffmanTree(merged, 128, 0, 7, 0, codebook);
     double bits = 0;
     if (tree != NULL) {
@@ -4450,6 +4473,7 @@ void DivExportTIAZip::computeMergedFrequenciesSearch() {
         for (size_t v = 0; v < W; v++) if (assign[v] == g) mask |= 1u << v;
         cost += groupCost(mask);
       }
+      if (cost >= 1e18) return;
       for (size_t v = 0; v < W; v++) if (assign[v] == 0) cost += literal[v];
       if (best < 0 || cost < best) {
         best = cost;
