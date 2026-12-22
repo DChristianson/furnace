@@ -3014,10 +3014,11 @@ size_t DivExportTIAZip::writeCodebookLengths(
     }
     if (entry.height > currentLength) {
       currentLength += 1;
-      if (entry.height > currentLength) {
+      // one guard for every length no code has (as writeCodebookFirstValues)
+      while (entry.height > currentLength) {
         w->writeText("\n    byte $00");
         bytesWritten += 1;
-        currentLength = entry.height;
+        currentLength += 1;
       }
       w->writeText(fmt::sprintf("\n    byte %d", total));
       bytesWritten += 1;
@@ -3059,11 +3060,12 @@ size_t DivExportTIAZip::writeCodebookFirstValues(
       continue;
     }
     lastHeight += 1;
-    if (lastHeight < entry.height) {
-      // guard entry
+    // a guard entry for every length no code has: the player's read_symbol steps one length per table entry, so
+    // codes after a gap of two or more lengths (as 4 then 7) were read as the wrong symbol with a single guard
+    while (lastHeight < entry.height) {
       w->writeText(fmt::sprintf("\n    byte %%%s; guard", bitcode.substr(0, lastHeight + 1)));
       bytesWritten += 1;
-      lastHeight = entry.height;
+      lastHeight += 1;
     }
     w->writeText(fmt::sprintf("\n    byte %%%s", bitcode));
     bytesWritten += 1;
@@ -3862,9 +3864,9 @@ void DivExportTIAZip::computeHuffmanCycles() {
         continue;
       }
       lastHeight += 1;
-      if (lastHeight < entry.height) {
+      while (lastHeight < entry.height) {
         first.push_back(std::stoi(bitcode.substr(0, lastHeight + 1), NULL, 2) & 0xff);
-        lastHeight = entry.height;
+        lastHeight += 1;
       }
       first.push_back(std::stoi(bitcode, NULL, 2) & 0xff);
     }
@@ -3875,9 +3877,9 @@ void DivExportTIAZip::computeHuffmanCycles() {
       if (currentLength == 0) currentLength = entry.height - 1;
       if (entry.height > currentLength) {
         currentLength += 1;
-        if (entry.height > currentLength) {
+        while (entry.height > currentLength) {
           lengths.push_back(0);
-          currentLength = entry.height;
+          currentLength += 1;
         }
         lengths.push_back(total & 0xff);
       }
