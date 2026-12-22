@@ -106,6 +106,77 @@ class DivExportTIAZip : public DivROMExport {
   std::map<const HuffmanTree *, std::map<AlphaCode, int>> huffmanCycles; // per tree and symbol: OP_HCYC
   void computeHuffmanCycles();
 
+  // search (plan 3 of the tiazip experiments): search=true, default off. Each part can be turned off alone.
+  bool search;
+  bool searchPrior;     // finding 2: longest earlier match, clipped and overlapping
+  bool searchLabel;     // a stored code falls through to the next stored code, not only to the next position
+  bool searchGroups;    // finding 5: pitch tables grouped by exact size over every grouping
+  bool searchJumpTypes; // finding 6: jump-type codes from real counts
+  bool searchSustain;   // finding 7: hold length chosen by size, up to 127
+  bool searchJumpMap;   // finding 9: jump table entries only where they save bits; index bits chosen by size
+  bool searchAnneal;    // finding 1: simulated annealing over which positions share a stored code
+  bool searchSemantic;  // finding 3: a stored code may stand in for any code that leaves the same registers
+  int searchMoves;      // annealing moves, in thousands, per round
+  int searchRounds;     // annealing rounds
+  int searchSeed;
+  bool overlapMatches;  // the greedy takes overlapping matches (finding 2)
+  bool assembleFixed;   // assembleSearch keeps the choices it made last time
+  double searchTemp;    // starting temperature, in bits
+  double searchLatePenalty; // bits: what the annealing counts for a frame its model makes late
+  int jumpMinUses;      // a jump target needs this many uses for a table entry (default 2)
+  std::map<AlphaCode, size_t> lastJumpTypeCounts; // jump pointers of each type in the last assembly
+  std::map<AlphaCode, size_t> jumpTypeWeights; // finding 6: the jump-type code weights (empty: the default)
+  std::vector<std::vector<AlphaCode>> playedSequences; // per stream: the code played at each position (finding 3)
+  std::vector<std::set<size_t>> sealedPositions;      // per stream: stored codes that must be followed by the next, wherever they play
+  std::vector<std::set<size_t>> isolatedPositions;    // per stream: positions stored alone, followed by the next position stored
+  void buildCodeSequences(
+    std::vector<AlphaCode> &alphabet,
+    std::map<AlphaCode, AlphaChar> &index,
+    std::map<AlphaChar, size_t> &alphaCharWeights
+  );
+  void encodeGreedyRounds(
+    const std::vector<AlphaCode> &alphabet,
+    const std::map<AlphaCode, AlphaChar> &index,
+    const std::map<AlphaChar, size_t> &alphaCharWeights
+  );
+  void greedyCopyMap(
+    size_t subsong,
+    int channel,
+    const std::vector<AlphaCode> &codeSequence,
+    const std::set<size_t> &protect,
+    std::vector<size_t> &copyMap
+  );
+  void labelCopyMap(
+    size_t subsong,
+    int channel,
+    const std::vector<AlphaCode> &codeSequence,
+    const std::vector<size_t> &copyMap,
+    std::vector<AlphaCode> &compressedCodeSequence,
+    std::vector<AlphaCode> &trackSequence,
+    std::map<size_t, size_t> &trackPositionMap
+  );
+  void rewriteReturns(
+    std::vector<AlphaCode> &compressedCodeSequence,
+    std::vector<AlphaCode> &trackSequence,
+    std::map<size_t, size_t> &trackPositionMap
+  );
+  size_t encodeFromCopyMaps(bool withCycles);
+  size_t searchGreedy(
+    const std::vector<AlphaCode> &alphabet,
+    const std::map<AlphaCode, AlphaChar> &index,
+    const std::map<AlphaChar, size_t> &alphaCharWeights
+  );
+  std::vector<std::vector<std::pair<unsigned short, unsigned short>>> priorMatches; // per stream: (start, length) of the longest earlier match
+  std::set<std::pair<int, int>> groupTogether; // finding 3: waveforms whose pitch tables must be the same
+
+  size_t assembleSearch();
+  size_t totalBytes();
+  size_t searchCycleLimit(String &report, size_t &over);
+  void searchEncode();
+  void annealCopyMaps();
+  void checkPlayedRegisters();
+  void computeMergedFrequenciesSearch();
+
   // assembly area 
 
   std::vector<RegisterDump*> registerDumps;
