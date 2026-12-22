@@ -1112,12 +1112,22 @@ int main(int argc, char** argv) {
               break; // extension matched, stop searching
             }
           }
-          if (romTarget == DIV_ROM_ABSTRACT) {
+          if (romTarget == DIV_ROM_ABSTRACT && !matchByTargetName) {
             romTarget = opt; // use first viable, but keep searching for extension match
           }
         }
       }
-      if (romTarget > DIV_ROM_ABSTRACT && romTarget < DIV_ROM_MAX) {
+      if (matchByTargetName && romTarget == DIV_ROM_ABSTRACT) {
+        // a named target is never swapped for another: that one would write its own kind of output
+        String chips;
+        for (int i=0; i<e.song.systemLen; i++) {
+          if (i>0) chips+=", ";
+          chips+=e.getSystemName(e.song.system[i]);
+        }
+        reportError(fmt::sprintf(_("ROM export target %s cannot export this song (chips: %s)."),romTargetName,chips));
+        finishLogFile();
+        return 1;
+      } else if (romTarget > DIV_ROM_ABSTRACT && romTarget < DIV_ROM_MAX) {
         logI("exporting ROM format %s", e.getROMExportDef(romTarget)->name);
         DivROMExport* pendingExport = e.buildROM(romTarget);
         if (pendingExport==NULL) {
