@@ -13,43 +13,21 @@ audio_data_1_ptr      ds 2 ; channel 1 data stream
 audio_span_0_ptr      ds 2 ; channel 0 span stream
 audio_span_1_ptr      ds 2 ; channel 1 span stream
 
+; audio_restart_track zeroes the 16 bytes from audio_stream_buf, and nothing else: the four stream bit
+; buffers, the two timers, the high bytes of the two furthest-return pointers (0 is below any stream
+; position, so the first jump of a pass always saves its own) and the channel state the encoder codes the
+; first notes against. Arrays indexed by channel (x = 0, 2) have a stride of 2, so they interleave.
+audio_stream_buf
+audio_data_0_buf      ds 1 ; channel 0 data stream
 audio_timer
 audio_timer_0         ds 1
-audio_stream_skip     ds 1
-audio_timer_1         ds 1
-
-audio_stream_buf  
-audio_data_0_buf      ds 1 ; channel 0 data stream
-audio_stream_next_addr_lo
-first_code            ds 1
 audio_data_1_buf      ds 1 ; channel 1 data stream
-audio_stream_next_addr_hi
-first_idx             ds 1
+audio_timer_1         ds 1
 audio_span_0_buf      ds 1 ; channel 0 span stream
-audio_stream_next_addr_buf
-curr_code_len         ds 1 ; BUGBUG: unused
+audio_data_ff_hi
+audio_data_0_ff_hi    ds 1 ; furthest position where we took a jump in the data stream
 audio_span_1_buf      ds 1 ; channel 1 span stream
-command_ptr
-command_ptr_lo
-symbol                ds 1
-command_ptr_hi        ds 1
-
-audio_data_last_ptr
-audio_data_last_lo
-audio_data_last_hi = . + 1
-audio_data_0_last_ptr ds 2 ; position where we took last jump in data stream
-audio_data_1_last_ptr ds 2 ; 
-audio_data_ff_ptr
-audio_data_ff_lo
-audio_data_ff_hi = . + 1
-audio_data_0_ff_ptr   ds 2 ; max position where we took last jump in data stream
-audio_data_1_ff_ptr   ds 2 ; 
-audio_data_last_buf
-audio_data_0_last_buf ds 1 ; last jump buffer state
-audio_data_ff_buf
-audio_data_0_ff_buf   ds 1
-audio_data_1_last_buf ds 1
-audio_data_1_ff_buf   ds 1
+audio_data_1_ff_hi    ds 1
 
 audio_channel_cx
 audio_channel_cx_0    ds 1
@@ -64,6 +42,29 @@ audio_channel_vx_0    ds 1
 audio_channel_dv_1    ds 1
 audio_channel_vx_1    ds 1
 
+; not reset: each pass writes these before it reads them (the encoder puts no return before the first jump)
+audio_data_last_ptr
+audio_data_last_lo
+audio_data_last_hi = . + 1
+audio_data_0_last_ptr ds 2 ; position where we took last jump in data stream
+audio_data_1_last_ptr ds 2 ;
+audio_data_ff_lo
+audio_data_0_ff_lo    ds 1
+audio_data_ff_buf
+audio_data_0_ff_buf   ds 1
+audio_data_1_ff_lo    ds 1
+audio_data_1_ff_buf   ds 1
+audio_data_last_buf
+audio_data_0_last_buf ds 1 ; last jump buffer state
+audio_stream_skip     ds 1
+audio_data_1_last_buf ds 1
+audio_stream_next_addr_lo ds 1
+audio_stream_next_addr_hi ds 1
+audio_stream_next_addr_buf ds 1
+command_ptr
+command_ptr_lo
+symbol                ds 1
+command_ptr_hi        ds 1 ; set once, by audio_play_track
 
     ENDM
 
@@ -90,38 +91,43 @@ _audio_track_save
             sty audio_track
             rts
 audio_play_track
+            lda #>CODE_WRITE_REGISTERS_111 ; the command handlers' page, for jmp (command_ptr)
+            sta command_ptr_hi
+            lda #0
+            sta audio_vx
+            sta audio_vx+1
+audio_restart_track
+            ; the loop (CODE_STOP) comes here too: reset the decoder state the encoder relies on, so every pass
+            ; plays like the first. One loop copies the track's stream pointers from AUDIO_TRACKS (8 bytes a
+            ; track, in reverse order) and zeroes the 16 bytes from audio_stream_buf.
+    IF AUDIO_NUM_TRACKS = 1
+            ldy #0
+    ELSE
             lda audio_track
             asl
             asl
             asl
             tay
+    ENDIF
             ldx #7
-_audio_play_setup_loop
+_audio_restart_loop
             lda AUDIO_TRACKS,y
             sta audio_stream_ptr,x
+            lda #0
+            sta audio_stream_buf,x
+            sta audio_stream_buf+8,x
             iny
             dex
-            bpl _audio_play_setup_loop
-            ldx #3
-_audio_play_pointer_copy
-            lda audio_stream_ptr,x
-            sta audio_data_last_ptr,x
-            sta audio_data_ff_ptr,x
-            dex
-            bpl _audio_play_pointer_copy
-            lda #0
-            sta audio_timer_0
-            sta audio_timer_1
-            sta audio_data_0_buf
-            sta audio_data_1_buf
-            sta audio_vx
-            sta audio_vx+1
+            bpl _audio_restart_loop
             rts
     ENDM
 
     MAC AUDIO_DECODE
 
-ADDRESS_INDEX_BITS = 5
+    IFNCONST AUDIO_JUMP_INDEX_BITS
+AUDIO_JUMP_INDEX_BITS = 5          ; the encoder's jumpMapBits, 1 to 8 (Track_data.asm sets it)
+    ENDIF
+ADDRESS_INDEX_BITS = AUDIO_JUMP_INDEX_BITS
 ADDRESS_BITS_HI = 4
 ADDRESS_BITS_LO = 8
 ADDRESS_BITS_BUF = 3
@@ -160,7 +166,10 @@ CODE_BRANCH_POINT:
             ldx audio_data_stream_idx
             sta command_ptr_lo
             jmp (command_ptr)
-CODE_STOP = audio_play_track
+CODE_STOP:
+            ; end of the song: restart it and decode its first frame in this frame, both channels
+            jsr audio_restart_track
+            jmp audio_update
 CODE_RETURN_FF:
             ;ldx audio_data_stream_idx
             lda audio_data_ff_lo,x
@@ -219,7 +228,7 @@ _audio_stream_read_short
             sty audio_stream_next_addr_buf
             bpl _audio_stream_read_return ; should be positive
 CODE_JUMP_INDEX:
-            ldy #%11110000
+            ldy #[$FF << [9 - ADDRESS_INDEX_BITS]] & $FF ; reads ADDRESS_INDEX_BITS bits
             jsr read_symbol_y
             sta audio_stream_buf,x
             lda AUDIO_JUMP_TABLE_LO_START,y
@@ -285,8 +294,6 @@ _audio_update_loopback:
             bpl _audio_update_next_channel
             inc audio_timer,x ; safety
 _audio_update_next_command
-            lda #>CODE_WRITE_REGISTERS_111
-            sta command_ptr_hi
             audio_decode_command_MACRO
             sta command_ptr_lo
             jmp (command_ptr)

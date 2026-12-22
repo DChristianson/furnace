@@ -263,18 +263,51 @@ void DivExportTIAZip::run() {
   minSpanLength = conf.getInt("minSpanLength", 3);
   maxSustain = conf.getInt("maxSustain", 16);
   jumpMapBits = conf.getInt("jumpMapBits", 5);
+  if (jumpMapBits < 1 || jumpMapBits > 8) {
+    // the player reads an index into Y (at most 8 bits), and an index of 0 bits is no index
+    logW("tiazip: jumpMapBits %d out of range 1 to 8, using %d", jumpMapBits, jumpMapBits < 1 ? 1 : 8);
+    jumpMapBits = jumpMapBits < 1 ? 1 : 8;
+  }
   returnFF = conf.getBool("returnFF", true);
   changeControlPredict = conf.getBool("changeControlPredict", true);
   changeFrequencyPredict = conf.getBool("changeFrequencyPredict", false);
   branchPointerOptimization = conf.getBool("bpo", false);
   branchWeight = conf.getInt("branchWeight", 13);
+  // back: add the BACK command (return to the note before the current one, then read a volume).
+  // needs the branch pointer player (bpo), whose copy tiazip_2b_player_core.asm decodes it.
+  backCommand = conf.getBool("back", false) && branchPointerOptimization;
 
-  baseDataOffset = 0xF100;
+  // dataOrigin: the address of the first data stream byte (AUDIO_DATA_OFFSET) in the player ROM.
+  // MiniPlayer.asm puts it at $F100; a layout that packs the core first must pass its real address.
+  baseDataOffset = conf.getInt("dataOrigin", 0xF100);
   blockSize = (0x10000 - baseDataOffset) * 8;
   addressBits = 15;
   addressIndexBits = jumpMapBits;
 
   logD("maxSustain %d jumpMapBits %d", maxSustain, jumpMapBits);
+
+  // decode time: cycleWeights=<file> gives the cycle cost of every decode operation (from calibrate.sh) and the
+  // frame budget. With it, Track_cycles.txt lists the modelled decode cycles of every frame. cycleLimit=true (needs
+  // the weights; default off) keeps every frame, the loop frame too, under the budget. decodeOps=true writes
+  // Track_ops.txt, the operations counted in every frame, for calibration.
+  cycleLimit = conf.getBool("cycleLimit", false);
+  writeDecodeOps = conf.getBool("decodeOps", false);
+  String cycleWeightsPath = conf.getString("cycleWeights", "");
+  if (!cycleWeightsPath.empty() && !readCycleWeights(cycleWeightsPath)) {
+    logE("tiazip: cannot read cycleWeights %s", cycleWeightsPath);
+    failed = true;
+    running = false;
+    return;
+  }
+  if (cycleLimit && cycleWeights.empty()) {
+    logE("tiazip: cycleLimit needs cycleWeights");
+    failed = true;
+    running = false;
+    return;
+  }
+  if (conf.getInt("cycleBudget", 0) > 0) {
+    cycleWeights["budget"] = conf.getInt("cycleBudget", 0);
+  }
 
   assert(compressionLevel <= 4 && compressionLevel >= 0);
 
@@ -338,7 +371,8 @@ enum CODE_TYPE {
   RETURN_LAST,     // 11 return to last jump point
   RETURN_FF,       // 12 advance to end of stream
   RETURN_NOOP,     // 13
-  VELOCITY         // 14 set velocity
+  VELOCITY,        // 14 set velocity
+  BACK             // 15 swap to the note (control, frequency) before the current one, then read a volume
 };
 
 static const std::map<CODE_TYPE, size_t> CODE_TYPE_WEIGHTS = {
@@ -356,7 +390,8 @@ static const std::map<CODE_TYPE, size_t> CODE_TYPE_WEIGHTS = {
   {RETURN_LAST, 4},
   {RETURN_FF, 4},
   {RETURN_NOOP, 0},
-  {VELOCITY, 5}
+  {VELOCITY, 5},
+  {BACK, 4}
 };
 
 enum CHANGE_STATE {
@@ -397,6 +432,11 @@ AlphaCode CODE_VELOCITY(int velocity) {
   return (AlphaCode) ((AlphaCode) VELOCITY << 56 | (velocity & 0xff));
 }
 
+// BACK holds only the volume (same place as in a write), not the note: that lets different note pairs match
+AlphaCode CODE_BACK(unsigned char vx) {
+  return (AlphaCode) ((AlphaCode) BACK << 56 | (AlphaCode) vx << 8);
+}
+
 // Fixed codes
 const AlphaCode CODE_STOP = ((AlphaCode) STOP) << 56;
 const AlphaCode CODE_WRITE_REGISTERS_MASK = 0xffff00ff00ff0000;
@@ -413,6 +453,7 @@ const AlphaCode CODE_VOL_DEC = ((AlphaCode) VOL_DEC) << 56;
 const AlphaCode CODE_PAUSE_0 = ((AlphaCode) PAUSE) << 56;
 const AlphaCode CODE_SUSTAIN_0 = ((AlphaCode) SUSTAIN) << 56;
 const AlphaCode CODE_VELOCITY_0 = ((AlphaCode) VELOCITY) << 56;
+const AlphaCode CODE_BACK_0 = ((AlphaCode) BACK) << 56;
 const AlphaCode CODE_BRANCH_POINT = ((AlphaCode) BRANCH_POINT) << 56 | 0;
 const AlphaCode CODE_SKIP = ((AlphaCode) SKIP) << 56 | 0;
 const AlphaCode CODE_TAKE_DATA_JUMP = ((AlphaCode) TAKE_DATA_JUMP) << 56;
@@ -597,6 +638,7 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
 
   // prepare
   codeSequences.resize(e->song.subsong.size() * NUM_ZIP_CHANNELS);
+  codeNotes.resize(e->song.subsong.size() * NUM_ZIP_CHANNELS);
 
   // encode command streams
   size_t totalUncompressedSequenceSize = 0;
@@ -679,6 +721,9 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
       int intervalDuration = 0;
       ChannelState lastState(dumpSequence.initialState);
       ChannelState currentState(dumpSequence.initialState);
+      // back: the notes (control, frequency) written so far, current and the one before it
+      size_t notesWritten = 0;
+      unsigned char noteCx = 0, noteFx = 0, prevNoteCx = 0, prevNoteFx = 0;
       for (auto& n: dumpSequence.intervals) {
         intervalDuration += n.duration;
         if (intervalDuration > (*it).duration) {
@@ -696,7 +741,18 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
           logD("%d %d ACTIVATING EFFECT BIT", subsong, channel);
           currentState.registers[2] = 0x80 | (effectiveVelocity & 0x0f);
         }
-        encodeChannelStateCodes(currentState, n.duration, lastState, effectiveVelocity, codeSequence);
+        // BACK only after two notes since the start of the song, so state left over from a loop is never used
+        bool canBack = backCommand && notesWritten >= 2;
+        encodeChannelStateCodes(currentState, n.duration, lastState, effectiveVelocity, codeSequence, canBack, prevNoteCx, prevNoteFx);
+        // the note each code must leave playing, for validateBitstreams
+        codeNotes[subsong * NUM_ZIP_CHANNELS + channel].resize(codeSequence.size(), (currentState.registers[0] << 8) | currentState.registers[1]);
+        if (currentState.registers[0] != lastState.registers[0] || currentState.registers[1] != lastState.registers[1]) {
+          prevNoteCx = noteCx;
+          prevNoteFx = noteFx;
+          noteCx = currentState.registers[0];
+          noteFx = currentState.registers[1];
+          notesWritten++;
+        }
         lastState = currentState;
       }
       codeSequence.emplace_back(CODE_STOP);
@@ -731,9 +787,18 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
   CALC_ENTROPY(frequencyMap);
 
   // create compressed code sequence
-  compressedCodeSequences.resize(e->song.subsong.size() * NUM_ZIP_CHANNELS);
-  trackSequences.resize(e->song.subsong.size() * NUM_ZIP_CHANNELS);
-  trackPositionMaps.resize(e->song.subsong.size() * NUM_ZIP_CHANNELS);
+  // with cycleLimit, encode again until the modelled decode time of every frame is under the budget: each round
+  // protects the codes whose jumps make a frame late (see applyCycleLimit)
+  size_t numStreams = e->song.subsong.size() * NUM_ZIP_CHANNELS;
+  protectedCodes.resize(numStreams);
+  copyMaps.resize(numStreams);
+  for (int round = 0; ; round++) {
+  if (round > 0) {
+    resetEncoding();
+  }
+  compressedCodeSequences.assign(numStreams, std::vector<AlphaCode>());
+  trackSequences.assign(numStreams, std::vector<AlphaCode>());
+  trackPositionMaps.assign(numStreams, std::map<size_t, size_t>());
   for (size_t subsong = 0; subsong < e->song.subsong.size(); subsong++) {
     for (int channel = 0; channel < NUM_ZIP_CHANNELS; channel += 1) {
       auto &codeSequence = codeSequences[subsong * NUM_ZIP_CHANNELS + channel];
@@ -751,7 +816,9 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
         codeSequence,
         compressedCodeSequence,
         trackSequence,
-        trackPositionMap
+        trackPositionMap,
+        protectedCodes[subsong * NUM_ZIP_CHANNELS + channel],
+        copyMaps[subsong * NUM_ZIP_CHANNELS + channel]
       );
 
       validateCodeSequence(
@@ -857,6 +924,18 @@ void DivExportTIAZip::writeTrackDataTIAZip(int compressionLevel, int minSpanLeng
 
   assembleBitstreams();
   validateBitstreams();
+  if (!cycleLimit) {
+    break;
+  }
+  String report;
+  size_t added = applyCycleLimit(report);
+  logI("tiazip cycle limit round %d: %s", round, report);
+  if (added == 0 || round >= 400) {
+    break;
+  }
+  }
+
+  writeDecodeOpsFile();
   writeBitstreams();
 
 }
@@ -871,7 +950,9 @@ void DivExportTIAZip::compressCodeSequence(
   const std::vector<AlphaCode>&codeSequence,
   std::vector<AlphaCode> &compressedCodeSequence,
   std::vector<AlphaCode> &trackSequence,
-  std::map<size_t, size_t> &trackPositionMap
+  std::map<size_t, size_t> &trackPositionMap,
+  const std::set<size_t> &protect,
+  std::vector<size_t> &copyMapOut
 ) {
   logD("compressing subsong %d channel %d, code sequence size %d", subsong, channel, codeSequence.size());
 
@@ -914,6 +995,16 @@ void DivExportTIAZip::compressCodeSequence(
   Span nextSpan((int)subsong, channel, 0, 0);
   for (size_t i = 0; i < alphaSequence.size(); ) {
     root->find_prior(i, alphaSequence, nextSpan);
+    if (!protect.empty() && nextSpan.length > 0) {
+      // cycle limit: a protected code (by its leftmost copy) must always be followed by the code after it, so the
+      // player passes it without a branch point. No copy may start right after one, nor end on one.
+      if (i > 0 && protect.count(copyMap[i - 1]) && nextSpan.start != copyMap[i - 1] + 1) {
+        nextSpan.length = 0;
+      }
+      while (nextSpan.length > 0 && protect.count(copyMap[nextSpan.start + nextSpan.length - 1])) {
+        nextSpan.length--;
+      }
+    }
     size_t spanWeight = 0;
     size_t nextSpanEnd = nextSpan.start + nextSpan.length;
     for (size_t j = nextSpan.start; j < nextSpanEnd; j++) {
@@ -953,6 +1044,8 @@ void DivExportTIAZip::compressCodeSequence(
     logD("last span %d, %d - copy end %d", currentSpan.start, currentSpan.length, copyMap[copyMap.size() - 1]);
     spans.emplace_back(currentSpan);
   }
+
+  copyMapOut = copyMap;
 
   // prune all the trivial branch frequencies
   logD("prune trivial branches");
@@ -1076,6 +1169,9 @@ void DivExportTIAZip::compressCodeSequence(
   size_t returnIndex = 0;
   size_t nextReadIndex = 0;
   size_t nextSpanIndex = 0;
+  // no jump taken yet: the player's return pointers then hold the stream start, where a return would
+  // skip a jump pointer that is not there, so a jump may only become a return after the first jump
+  bool returnSet = false;
   while (true) {
     assert(nextReadIndex < compressedCodeSequence.size());
     AlphaCode c = compressedCodeSequence[nextReadIndex++];
@@ -1084,6 +1180,7 @@ void DivExportTIAZip::compressCodeSequence(
       c = compressedCodeSequence[nextReadIndex++];
       size_t jumpIndex = GET_CODE_JUMP_INDEX(c);
       returnIndex = nextReadIndex;
+      returnSet = true;
       if (returnIndex >= maxIndex) {
         maxIndex = returnIndex;
       }
@@ -1107,6 +1204,7 @@ void DivExportTIAZip::compressCodeSequence(
       c = compressedCodeSequence[nextReadIndex++];
       size_t jumpIndex = GET_CODE_JUMP_INDEX(c);
       returnIndex = nextReadIndex;
+      returnSet = true;
       if (returnIndex >= maxIndex) {
         maxIndex = returnIndex;
       }
@@ -1124,12 +1222,12 @@ void DivExportTIAZip::compressCodeSequence(
       s = trackSequence[nextSpanIndex];
       assert(GET_CODE_TYPE(s) == CODE_TYPE::JUMP);
       size_t jumpIndex = GET_CODE_JUMP_INDEX(s);
-      if (jumpIndex == returnIndex) {
+      if (returnSet && jumpIndex == returnIndex) {
         trackSequence[nextSpanIndex-1] = CODE_RETURN_LAST;
         trackSequence[nextSpanIndex] = CODE_RETURN_NOOP;
         logD("rewriting to return last from %d to %d", nextReadIndex-1, returnIndex);
 
-      } else if (returnFF && jumpIndex == maxIndex) {
+      } else if (returnSet && returnFF && jumpIndex == maxIndex) {
         trackSequence[nextSpanIndex-1] = CODE_RETURN_FF;
         trackSequence[nextSpanIndex] = CODE_RETURN_NOOP;
         logD("rewriting to return front from %d to %d", nextReadIndex-1, maxIndex);
@@ -1137,6 +1235,7 @@ void DivExportTIAZip::compressCodeSequence(
       } else {
         trackPositionMap[nextSpanIndex] = nextReadIndex; // track jumps do not advance data stream
         returnIndex = nextReadIndex + 1;
+        returnSet = true;
         if (returnIndex >= maxIndex) {
           maxIndex = returnIndex;
         }
@@ -1189,6 +1288,10 @@ void DivExportTIAZip::assembleBitstreams()
           dataCommandFrequencyMap[CODE_VELOCITY_0]++;
           unsigned char velocity = GET_CODE_VELOCITY(c);
           velocityFrequencyMap[(AlphaCode)velocity]++;          
+
+        } else if (type == CODE_TYPE::BACK) {
+          dataCommandFrequencyMap[CODE_BACK_0]++;
+          volumeFrequencyMap[GET_CODE_WRITE_VX(c)]++;
 
         } else if (type == CODE_TYPE::WRITE_REGISTERS) {
           AlphaCode ac = GET_CODE_WRITE_REGISTERS_MASKED(c); 
@@ -1654,6 +1757,14 @@ Bitstream * DivExportTIAZip::assembleDatastream(
         break;
       }
 
+      case CODE_TYPE::BACK: {
+        unsigned char vx = GET_CODE_WRITE_VX(c);
+        logD("DATA %d@%08x - BACK VX %d", i, GET_ADDRESS_COMPONENTS(dataStream->position()), vx);
+        dataStream->writeBits(dataCommandCodes.at(CODE_BACK_0));
+        dataStream->writeBits(volumeCodes.at(vx));
+        break;
+      }
+
       case CODE_TYPE::JUMP: {
 
         JUMP_POINTER_TYPE jumpType = jumpTypeAssignments[i];
@@ -1749,8 +1860,12 @@ void DivExportTIAZip::writeBitstreams() {
   trackData->writeText(fmt::sprintf("; Author: %s\n", e->song.author));
 
   trackData->writeText(fmt::sprintf("\nAUDIO_NUM_TRACKS = %d\n", numSongs));
+  // the player reads index jump pointers of this many bits (cores: AUDIO_JUMP_INDEX_BITS, default 5)
+  trackData->writeText(fmt::sprintf("AUDIO_JUMP_INDEX_BITS = %d\n", addressIndexBits));
 
-  if (branchPointerOptimization) {
+  if (backCommand) {
+    trackData->writeText("\n#include \"cores/tiazip_2b_player_core.asm\"\n");
+  } else if (branchPointerOptimization) {
     trackData->writeText("\n#include \"cores/tiazip_2_player_core.asm\"\n");
   } else {
     trackData->writeText("\n#include \"cores/tiazip_1_player_core.asm\"\n");
@@ -2098,6 +2213,9 @@ void DivExportTIAZip::validateBitstreams() {
 
   // validate bitstream
   size_t streamDataOffset = (baseDataOffset << 3);
+  computeHuffmanCycles();
+  codeBoundaryOps.assign(e->song.subsong.size() * NUM_ZIP_CHANNELS, std::vector<DecodeOps>());
+  codeOwnOps.assign(e->song.subsong.size() * NUM_ZIP_CHANNELS, std::vector<DecodeOps>());
   for (size_t subsong = 0; subsong < e->song.subsong.size(); subsong++) {
     for (int channel = 0; channel < NUM_ZIP_CHANNELS; channel += 1) {
       logD("starting validation %d %d", subsong, channel);
@@ -2111,117 +2229,240 @@ void DivExportTIAZip::validateBitstreams() {
       size_t returnAddress = 0;
       size_t maxAddress = 0;
       unsigned char lastCx = 0;
+      // back: the player's notes. Every write of control or frequency first copies the current note to the
+      // previous one; BACK swaps them. lastCx is the current control (it picks the frequency table).
+      unsigned char lastFx = 0, prevCx = 0, prevFx = 0;
       AlphaCode lastCommand = 0;
+      // decode-time model: count what the player does, as it does it. cur holds the operations since the last
+      // code; beforeCommand those before the command that is being decoded.
+      auto &boundaryOps = codeBoundaryOps[subsong * NUM_ZIP_CHANNELS + channel];
+      auto &ownOps = codeOwnOps[subsong * NUM_ZIP_CHANNELS + channel];
+      DecodeOps cur, beforeCommand;
+      // the player saves a return point before the jump pointer, and skips the pointer when it returns there
+      size_t returnPointer = 0, maxPointer = 0;
+      // the player moves its furthest return point when (address, bit buffer) of the saved point, compared as one
+      // 24-bit number, is at least that of the furthest one. Within one byte that order is not the stream order
+      // (the buffer shrinks as bits are read), so it can differ from maxAddress: count its moves as it does.
+      uint32_t playerFF = 0;
+      size_t playerFFPointer = 0;
+      auto playerMark = [&](size_t p) -> uint32_t {
+        if (p == 0) return 0;
+        size_t byteIndex = (p - 1) >> 3;
+        int consumed = ((p - 1) & 7) + 1;
+        size_t keep = dataStream->position();
+        dataStream->seek(byteIndex << 3);
+        unsigned int b = dataStream->readByte();
+        dataStream->seek(keep);
+        unsigned int buf = consumed == 8 ? 1 : ((b >> consumed) | (1 << (8 - consumed)));
+        return (uint32_t)((((streamDataOffset >> 3) + byteIndex) << 8) | buf);
+      };
+      auto playerSave = [&](size_t p) {
+        uint32_t mark = playerMark(p);
+        if (mark >= playerFF) {
+          playerFF = mark;
+          playerFFPointer = p;
+          cur.n[OP_FFUP]++;
+        }
+      };
+      auto loads = [](size_t p0, size_t p1) {
+        // the player loads a stream byte when it reads the bit at a byte boundary
+        int n = 0;
+        for (size_t p = p0; p < p1; p++) {
+          if ((p & 7) == 0) n++;
+        }
+        return n;
+      };
+      auto huff = [&](HuffmanTree *tree, Bitstream *stream) {
+        size_t p0 = stream->position();
+        AlphaCode c = tree->decode(stream);
+        size_t p1 = stream->position();
+        if (p1 > p0) {
+          cur.n[OP_HSYM]++;
+          cur.n[OP_HBIT] += p1 - p0;
+          cur.n[OP_HLOAD] += loads(p0, p1);
+          auto it = huffmanCycles.find(tree);
+          if (it != huffmanCycles.end() && it->second.count(c)) {
+            cur.n[OP_HCYC] += it->second.at(c);
+          }
+        }
+        return c;
+      };
+      auto fixedBits = [&](Bitstream *stream, unsigned char bits) {
+        size_t p0 = stream->position();
+        size_t value = stream->readBits(bits);
+        cur.n[OP_FBIT] += bits;
+        cur.n[OP_FLOAD] += loads(p0, p0 + bits);
+        return value;
+      };
+      auto frequency = [&](AlphaCode mfc) {
+        HuffmanTree *tree = mergedFrequencyTrees.at(mfc);
+        if (compressionLevel > 2 && mfc == 0 && mergedFrequencyCodebooks.size() > 1) {
+          // the player reads frequencies of merged control 0 as 5 literal bits
+          size_t p0 = dataStream->position();
+          AlphaCode fx = tree->decode(dataStream);
+          size_t p1 = dataStream->position();
+          cur.n[OP_FREQLIT]++;
+          cur.n[OP_FBIT] += p1 - p0;
+          cur.n[OP_FLOAD] += loads(p0, p1);
+          return fx;
+        }
+        return huff(tree, dataStream);
+      };
+      // a jump pointer: its type, then its bits; returns the type
+      auto pointer = [&](Bitstream *stream, size_t &value, bool take) {
+        JUMP_POINTER_TYPE type = (JUMP_POINTER_TYPE) huff(jumpTypeCodeTree, stream);
+        switch (type) {
+          case JUMP_POINTER_TYPE::LONG:
+            value = fixedBits(stream, addressBits);
+            cur.n[take ? OP_TAKE_LONG : OP_SKIP_LONG]++;
+            break;
+          case JUMP_POINTER_TYPE::SHORT:
+            value = fixedBits(stream, 11);
+            cur.n[take ? OP_TAKE_SHORT : OP_SKIP_SHORT]++;
+            break;
+          case JUMP_POINTER_TYPE::INDEX:
+            value = fixedBits(stream, addressIndexBits);
+            cur.n[take ? OP_TAKE_INDEX : OP_SKIP_INDEX]++;
+            break;
+        }
+        return type;
+      };
       while (dataStream->hasBits()) {
+        beforeCommand = cur;
         size_t streamPosition = dataStream->position();
         logD("AT datastream=%08x trackstream=%08x", GET_ADDRESS_COMPONENTS(streamPosition), GET_ADDRESS_COMPONENTS(trackStream->position()));
         AlphaCode code;
-        AlphaCode nextCommand = dataCommandCodeTree->decode(dataStream);
+        AlphaCode nextCommand = huff(dataCommandCodeTree, dataStream);
         if (lastCommand == CODE_BRANCH_POINT && nextCommand == CODE_BRANCH_POINT) {
           logD("SPAN: double branch point at %08x", streamPosition);
         }
         switch (nextCommand) {
           case CODE_WRITE_REGISTERS_111: {
+            cur.n[OP_W111]++;
+            if (backCommand) cur.n[OP_NOTESAVE]++;
             CHANGE_STATE cc = CHANGE_STATE::CHANGE;
-            unsigned char cx = mergedControlTrees.at(channel)->decode(dataStream);
+            unsigned char cx = huff(mergedControlTrees.at(channel), dataStream);
 
             CHANGE_STATE fc = CHANGE_STATE::CHANGE;
             // unsigned char fx = frequencyTree->decode(dataStream);
             AlphaCode mfc = controlCodeMergeMap.at(cx);
-            unsigned char fx = mergedFrequencyTrees.at(mfc)->decode(dataStream);
+            unsigned char fx = frequency(mfc);
 
             CHANGE_STATE vc = CHANGE_STATE::CHANGE;
-            unsigned char vx = volumeTree->decode(dataStream);
+            unsigned char vx = huff(volumeTree, dataStream);
 
             code = CODE_WRITE_REGISTERS(cc, cx, fc, fx, vc, vx, 1);
-            lastCx = cx;
+            prevCx = lastCx; prevFx = lastFx;
+            lastCx = cx; lastFx = fx;
             break;
           }
 
           case CODE_WRITE_REGISTERS_110: {
+            cur.n[OP_W110]++;
+            if (backCommand) cur.n[OP_NOTESAVE]++;
             CHANGE_STATE cc = CHANGE_STATE::CHANGE;
-            unsigned char cx = mergedControlTrees.at(channel)->decode(dataStream);
+            unsigned char cx = huff(mergedControlTrees.at(channel), dataStream);
 
             CHANGE_STATE fc = CHANGE_STATE::CHANGE;
             // unsigned char fx = frequencyTree->decode(dataStream);
             AlphaCode mfc = controlCodeMergeMap.at(cx);
-            unsigned char fx = mergedFrequencyTrees.at(mfc)->decode(dataStream);
+            unsigned char fx = frequency(mfc);
 
             code = CODE_WRITE_REGISTERS(cc, cx, fc, fx, CHANGE_STATE::NOOP, 0, 1);
-            lastCx = cx;
+            prevCx = lastCx; prevFx = lastFx;
+            lastCx = cx; lastFx = fx;
             break;
           }
 
           case CODE_WRITE_REGISTERS_101: {
+            cur.n[OP_W101]++;
+            if (backCommand) cur.n[OP_NOTESAVE]++;
             CHANGE_STATE cc = CHANGE_STATE::CHANGE;
-            unsigned char cx = mergedControlTrees.at(channel)->decode(dataStream);
+            unsigned char cx = huff(mergedControlTrees.at(channel), dataStream);
 
             CHANGE_STATE vc = CHANGE_STATE::CHANGE;
-            unsigned char vx = volumeTree->decode(dataStream);
+            unsigned char vx = huff(volumeTree, dataStream);
 
             code = CODE_WRITE_REGISTERS(cc, cx, CHANGE_STATE::NOOP, 0, vc, vx, 1);
+            prevCx = lastCx; prevFx = lastFx;
             lastCx = cx;
             break;
           }
 
 
           case CODE_WRITE_REGISTERS_100: {
+            cur.n[OP_W100]++;
+            if (backCommand) cur.n[OP_NOTESAVE]++;
             CHANGE_STATE cc = CHANGE_STATE::CHANGE;
-            unsigned char cx = mergedControlTrees.at(channel)->decode(dataStream);
+            unsigned char cx = huff(mergedControlTrees.at(channel), dataStream);
 
             code = CODE_WRITE_REGISTERS(cc, cx, CHANGE_STATE::NOOP, 0, CHANGE_STATE::NOOP, 0, 1);
+            prevCx = lastCx; prevFx = lastFx;
             lastCx = cx;
             break;
           }
 
           case CODE_WRITE_REGISTERS_011: {
+            cur.n[OP_W011]++;
+            if (backCommand) cur.n[OP_NOTESAVE]++;
 
             CHANGE_STATE fc = CHANGE_STATE::CHANGE;
             // unsigned char fx = frequencyTree->decode(dataStream);
             AlphaCode mfc = controlCodeMergeMap.at(lastCx);
-            unsigned char fx = mergedFrequencyTrees.at(mfc)->decode(dataStream);
+            unsigned char fx = frequency(mfc);
             
             CHANGE_STATE vc = CHANGE_STATE::CHANGE;
-            unsigned char vx = volumeTree->decode(dataStream);
+            unsigned char vx = huff(volumeTree, dataStream);
   
             code = CODE_WRITE_REGISTERS(CHANGE_STATE::NOOP, lastCx, fc, fx, vc, vx, 1);
+            prevCx = lastCx; prevFx = lastFx;
+            lastFx = fx;
             break;
           }
 
           case CODE_WRITE_REGISTERS_001: {
+            cur.n[OP_W001]++;
 
             CHANGE_STATE vc = CHANGE_STATE::CHANGE;
-            unsigned char vx = volumeTree->decode(dataStream);
+            unsigned char vx = huff(volumeTree, dataStream);
 
             code = CODE_WRITE_REGISTERS(CHANGE_STATE::NOOP, lastCx, CHANGE_STATE::NOOP, 0, vc, vx, 1);
             break;
           }
 
           case CODE_WRITE_REGISTERS_010: {
+            cur.n[OP_W010]++;
+            if (backCommand) cur.n[OP_NOTESAVE]++;
 
             CHANGE_STATE fc = CHANGE_STATE::CHANGE;
             // unsigned char fx = frequencyTree->decode(dataStream);
             AlphaCode mfc = controlCodeMergeMap.at(lastCx);
-            unsigned char fx = mergedFrequencyTrees.at(mfc)->decode(dataStream);
+            unsigned char fx = frequency(mfc);
 
             code = CODE_WRITE_REGISTERS(CHANGE_STATE::NOOP, lastCx, fc, fx, CHANGE_STATE::NOOP, 0, 1);
+            prevCx = lastCx; prevFx = lastFx;
+            lastFx = fx;
             break;
           }
 
           case CODE_TAKE_DATA_JUMP: {
             // get address
+            cur.n[OP_DJUMP]++;
+            cur.n[OP_SAVE]++;
+            size_t jumpPointer = dataStream->position();
             size_t nextAddress;
-            switch(jumpTypeCodeTree->decode(dataStream)) {
+            size_t pointerValue;
+            switch(pointer(dataStream, pointerValue, true)) {
               case JUMP_POINTER_TYPE::LONG:
                 logD("DATA JUMP LONG"); {
-                nextAddress = dataStream->readBits(addressBits);
+                nextAddress = pointerValue;
                 break;
               }
 
               case JUMP_POINTER_TYPE::SHORT: {
                 logD("DATA JUMP SHORT from %08x", BITSTREAM_2_ADDRESS(dataStream->position()));
                 // relative
-                size_t relativeJump = dataStream->readBits(11);
+                size_t relativeJump = pointerValue;
                 size_t shiftAddr = relativeJump & 0x07;
                 size_t relativeAddr = relativeJump >> 3;
                 if (relativeAddr & 0x80) {
@@ -2237,21 +2478,34 @@ void DivExportTIAZip::validateBitstreams() {
               }
 
               case JUMP_POINTER_TYPE::INDEX: {
-                size_t index = dataStream->readBits(addressIndexBits);
+                size_t index = pointerValue;
                 nextAddress = jumpTableAddresses[index];
                 logD("DATA JUMP INDEX %d -> %08x", index, nextAddress);
                 break;
               }
             }
           
+            cur.n[OP_SHIFT] += nextAddress & 7;
             nextAddress -= streamDataOffset;
             returnAddress = BITSTREAM_2_ADDRESS(dataStream->position());
+            returnPointer = jumpPointer;
             if (maxAddress < returnAddress) {
               maxAddress = returnAddress;
+              maxPointer = jumpPointer;
             }
+            playerSave(jumpPointer);
             logD("seek X");
             dataStream->seek(ADDRESS_2_BITSTREAM(nextAddress));
             continue;
+          }
+
+          case CODE_BACK_0: {
+            cur.n[OP_BACK]++;
+            unsigned char vx = huff(volumeTree, dataStream);
+            code = CODE_BACK(vx);
+            std::swap(lastCx, prevCx);
+            std::swap(lastFx, prevFx);
+            break;
           }
 
           case CODE_VOL_INC: {
@@ -2266,19 +2520,20 @@ void DivExportTIAZip::validateBitstreams() {
           }
 
           case CODE_PAUSE_0: {
-            AlphaCode dx = durationTree->decode(dataStream);
+            AlphaCode dx = huff(durationTree, dataStream);
             code = CODE_PAUSE((unsigned char) dx & 0x0f);
             break;
           }
 
           case CODE_SUSTAIN_0: {
-            AlphaCode dx = durationTree->decode(dataStream);
+            cur.n[OP_SUSTAIN]++;
+            AlphaCode dx = huff(durationTree, dataStream);
             code = CODE_SUSTAIN((unsigned char) dx & 0x0f);
             break;
           }
 
           case CODE_VELOCITY_0: {
-            AlphaCode dvx = velocityTree->decode(dataStream);
+            AlphaCode dvx = huff(velocityTree, dataStream);
             code = CODE_VELOCITY((char) dvx);
             break;
           }
@@ -2288,24 +2543,38 @@ void DivExportTIAZip::validateBitstreams() {
 
             // jump and seek
             size_t trackPosition = trackStream->position();
-            AlphaCode sx = trackCommandTree->decode(trackStream);
+            cur.n[OP_BRANCH]++;
+            AlphaCode sx = huff(trackCommandTree, trackStream);
             size_t nextAddress;
+            size_t pointerValue;
+            size_t jumpPointer = dataStream->position();
 
             if (sx == CODE_STOP) {
               logD("STOP");
+              cur.n[OP_STOP]++;
               code = CODE_STOP;
               break;
 
             } else if (sx == CODE_RETURN_LAST) {
               logD("seek A");
               assert(returnAddress < dataStream->size());
-              dataStream->seek(ADDRESS_2_BITSTREAM(returnAddress));
+              // the player returns to the jump pointer and skips it
+              cur.n[OP_SPAN_RLAST]++;
+              dataStream->seek(returnPointer);
+              pointer(dataStream, pointerValue, false);
+              assert(dataStream->position() == ADDRESS_2_BITSTREAM(returnAddress));
               continue;
 
             } else if (sx == CODE_RETURN_FF) {
               logD("seek B");
               assert(maxAddress < dataStream->size());
-              dataStream->seek(ADDRESS_2_BITSTREAM(maxAddress));
+              cur.n[OP_SPAN_RFF]++;
+              if (playerFFPointer != maxPointer) {
+                logW("tiazip: ss %d ch %d: the player's furthest return point (%d) is not the encoder's (%d)", subsong, channel, playerFFPointer, maxPointer);
+              }
+              dataStream->seek(maxPointer);
+              pointer(dataStream, pointerValue, false);
+              assert(dataStream->position() == ADDRESS_2_BITSTREAM(maxAddress));
               continue;
             
             } else if (sx == CODE_RETURN_NOOP) {
@@ -2314,36 +2583,25 @@ void DivExportTIAZip::validateBitstreams() {
               
             } else if (sx == CODE_SKIP) {
               // skip next datastream address
-              switch(jumpTypeCodeTree->decode(dataStream)) {
-                case JUMP_POINTER_TYPE::LONG:
-                  logD("SKIP LONG");
-                  dataStream->readBits(addressBits);
-                  break;
-                case JUMP_POINTER_TYPE::SHORT:
-                  logD("SKIP SHORT");
-                  dataStream->readBits(11);
-                  break;
-                case JUMP_POINTER_TYPE::INDEX:
-                  logD("SKIP INDEX");
-                  dataStream->readBits(addressIndexBits);
-                  break;
-              };
+              cur.n[OP_SPAN_SKIP]++;
+              pointer(dataStream, pointerValue, false);
               continue;
 
             } else if (sx == CODE_TAKE_DATA_JUMP ) {
-
-              switch(jumpTypeCodeTree->decode(dataStream)) {
+              cur.n[OP_SPAN_DJUMP]++;
+              cur.n[OP_SAVE]++;
+              switch(pointer(dataStream, pointerValue, true)) {
 
                 case JUMP_POINTER_TYPE::LONG: {
                   logD("DATA JUMP LONG");
-                  nextAddress = dataStream->readBits(addressBits);
+                  nextAddress = pointerValue;
                   break;
                 }
 
                 case JUMP_POINTER_TYPE::SHORT: {
                   logD("DATA JUMP SHORT from %08x", BITSTREAM_2_ADDRESS(dataStream->position()));
                   // relative
-                  size_t relativeJump = dataStream->readBits(11);
+                  size_t relativeJump = pointerValue;
                   size_t shiftAddr = relativeJump & 0x07;
                   size_t relativeAddr = relativeJump >> 3;
                   if (relativeAddr & 0x80) {
@@ -2360,7 +2618,7 @@ void DivExportTIAZip::validateBitstreams() {
                 }
 
                 case JUMP_POINTER_TYPE::INDEX: {
-                  size_t index = dataStream->readBits(addressIndexBits);
+                  size_t index = pointerValue;
                   nextAddress = jumpTableAddresses[index];
                   logD("DATA JUMP INDEX %d -> %08x", index, nextAddress);
                   break;
@@ -2369,18 +2627,20 @@ void DivExportTIAZip::validateBitstreams() {
 
             } else if (sx == CODE_TAKE_TRACK_JUMP) {
               // now read track 
-              switch(jumpTypeCodeTree->decode(trackStream)) {
+              cur.n[OP_SPAN_TJUMP]++;
+              cur.n[OP_SAVE]++;
+              switch(pointer(trackStream, pointerValue, true)) {
 
                 case JUMP_POINTER_TYPE::LONG: {
                   logD("TRACK JUMP LONG");
-                  nextAddress = trackStream->readBits(addressBits);
+                  nextAddress = pointerValue;
                   break;
                 }
 
                 case JUMP_POINTER_TYPE::SHORT: {
                   logD("TRACK JUMP SHORT from %08x", BITSTREAM_2_ADDRESS(dataStream->position()));
                   // relative
-                  size_t relativeJump = trackStream->readBits(11);
+                  size_t relativeJump = pointerValue;
                   size_t shiftAddr = relativeJump & 0x07;
                   size_t relativeAddr = relativeJump >> 3;
                   if (relativeAddr & 0x80) {
@@ -2397,39 +2657,34 @@ void DivExportTIAZip::validateBitstreams() {
                 }
 
                 case JUMP_POINTER_TYPE::INDEX: {
-                  size_t index = trackStream->readBits(addressIndexBits);
+                  size_t index = pointerValue;
                   nextAddress = jumpTableAddresses[index];
                   logD("TRACK JUMP INDEX %d -> %08x", index, nextAddress);
                   break;
                 }
               };
 
-              // skip datastream pointer to get distance
-              switch(jumpTypeCodeTree->decode(dataStream)) {
-                case JUMP_POINTER_TYPE::LONG:
-                  logD("SKIP LONG");
-                  dataStream->readBits(addressBits);
-                  break;
-                case JUMP_POINTER_TYPE::SHORT:
-                  logD("SKIP SHORT");
-                  dataStream->readBits(11);
-                  break;
-                case JUMP_POINTER_TYPE::INDEX:
-                  logD("SKIP INDEX");
-                  dataStream->readBits(addressIndexBits);
-                  break;
-              };
+              // skip datastream pointer to get distance: the player does not, it skips the pointer when it returns
+              {
+                DecodeOps notRead = cur;
+                pointer(dataStream, pointerValue, false);
+                cur = notRead;
+              }
 
             } else {
               // should not happen
               assert(false);
             }
 
+            cur.n[OP_SHIFT] += nextAddress & 7;
             nextAddress -= streamDataOffset;
             returnAddress = BITSTREAM_2_ADDRESS(dataStream->position());
+            returnPointer = jumpPointer;
             if (maxAddress < returnAddress) {
               maxAddress = returnAddress;
+              maxPointer = jumpPointer;
             }
+            playerSave(jumpPointer);
             logD("seek C");
             dataStream->seek(ADDRESS_2_BITSTREAM(nextAddress));
             continue;
@@ -2443,6 +2698,21 @@ void DivExportTIAZip::validateBitstreams() {
           logD("%d/%d: (%d/%d) [%d, %d] %016x ?= %016x", i, codeSequence.size(), streamPosition, dataStream->size(), returnAddress, maxAddress, code, codeToCompare);
         }
         assert(code == codeToCompare);
+        {
+          DecodeOps own = cur;
+          own.sub(beforeCommand);
+          boundaryOps.push_back(beforeCommand);
+          ownOps.push_back(own);
+          cur = DecodeOps();
+        }
+        // the decoded note (current control and frequency) must be the song's
+        if (GET_CODE_TYPE(code) == CODE_TYPE::WRITE_REGISTERS || GET_CODE_TYPE(code) == CODE_TYPE::BACK) {
+          unsigned short note = codeNotes[subsong * NUM_ZIP_CHANNELS + channel][i - 1];
+          if (note != ((lastCx << 8) | lastFx)) {
+            logE("note mismatch at %d: %04x != %02x%02x", i - 1, note, lastCx, lastFx);
+          }
+          assert(note == ((lastCx << 8) | lastFx));
+        }
       }
       logD("ss %d ch %d is valid at %d/%d %d", subsong, channel, i, codeSequence.size(), dataStream->position());
       assert(i == codeSequence.size());
@@ -2775,6 +3045,8 @@ size_t DivExportTIAZip::writeCommandCodes(
       w->writeText(fmt::sprintf("\n    byte <CODE_SUSTAIN; %s", bitcode));
     } else if (type == CODE_TYPE::VELOCITY) {
       w->writeText(fmt::sprintf("\n    byte <CODE_VELOCITY; %s", bitcode));
+    } else if (type == CODE_TYPE::BACK) {
+      w->writeText(fmt::sprintf("\n    byte <CODE_BACK; %s", bitcode));
     } else if (type == CODE_TYPE::WRITE_REGISTERS) {
       if (code == CODE_WRITE_REGISTERS_001) {
         w->writeText(fmt::sprintf("\n    byte <CODE_WRITE_REGISTERS_001; %s", bitcode));
@@ -3005,7 +3277,10 @@ size_t DivExportTIAZip::encodeChannelStateCodes(
   const char duration,
   const ChannelState& last,
   const int velocity,
-  std::vector<AlphaCode> &out)
+  std::vector<AlphaCode> &out,
+  bool canBack,
+  unsigned char prevCx,
+  unsigned char prevFx)
 {
   // when duration is zero... some kind of rounding issue has happened upstream... we force to 1...
   if (duration == 0) {
@@ -3049,7 +3324,11 @@ size_t DivExportTIAZip::encodeChannelStateCodes(
   //   out.emplace_back(CODE_PAUSE(dx - 1));
   //   codesWritten++;
   // } else 
-  if (cc + fc + vc> 0) {
+  if (canBack && cc + fc > 0 && audcx == prevCx && audfx == prevFx) {
+    // the note before the current one: BACK, always with a volume
+    out.emplace_back(CODE_BACK(audvx));
+    codesWritten++;
+  } else if (cc + fc + vc> 0) {
     out.emplace_back(CODE_WRITE_REGISTERS(
       cc,
       audcx,
@@ -3089,3 +3368,478 @@ void DivExportTIAZip::writeWaveformHeader(SafeWriter* w, const char * key) {
   w->writeText(fmt::sprintf("%s_ADDR\n", key));
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// decode-time model (cycleWeights, cycleLimit, decodeOps)
+
+static const char *DECODE_OP_NAMES[NUM_DECODE_OPS] = {
+  "hsym", "hbit", "hload", "fbit", "fload",
+  "w111", "w110", "w101", "w100", "w011", "w010", "w001",
+  "back", "sustain", "branch", "djump", "stop",
+  "span_skip", "span_djump", "span_tjump", "span_rlast", "span_rff",
+  "take_long", "take_short", "take_index",
+  "skip_long", "skip_short", "skip_index",
+  "shift", "save", "ffup", "freqlit", "hcyc", "notesave"
+};
+
+// the weights file: one "name value" per line, # starts a comment. Names are the DECODE_OP_NAMES, the
+// intercepts c1_dec, c1_idle, c0_dec, c0_idle (a channel that decodes a code, or only counts down its timer), gap
+// (from channel 1's last write to channel 0's start), budget (the most cycles that keep a frame on time, both
+// channels) and margin (the worst under-estimate seen in calibration)
+bool DivExportTIAZip::readCycleWeights(const String &path) {
+  FILE *f = fopen(path.c_str(), "r");
+  if (f == NULL) {
+    return false;
+  }
+  char line[512];
+  while (fgets(line, sizeof(line), f) != NULL) {
+    char name[128];
+    double value;
+    if (line[0] == '#') {
+      continue;
+    }
+    if (sscanf(line, "%127s %lf", name, &value) == 2) {
+      cycleWeights[name] = value;
+    }
+  }
+  fclose(f);
+  for (const char *needed : {"budget", "c1_dec", "c1_idle", "c0_dec", "c0_idle"}) {
+    if (cycleWeights.find(needed) == cycleWeights.end()) {
+      logE("tiazip: cycleWeights has no %s", needed);
+      return false;
+    }
+  }
+  return true;
+}
+
+double DivExportTIAZip::opCycles(const DecodeOps &ops) const {
+  double cycles = 0;
+  for (int i = 0; i < NUM_DECODE_OPS; i++) {
+    if (ops.n[i] == 0) continue;
+    auto it = cycleWeights.find(DECODE_OP_NAMES[i]);
+    if (it != cycleWeights.end()) {
+      cycles += it->second * ops.n[i];
+    }
+  }
+  return cycles;
+}
+
+// per frame of a subsong, the code each channel decodes (-1: none, its timer runs). The last frame is the loop:
+// channel 1 (decoded first) reads its way to STOP, the player restarts, then both channels decode code 0.
+struct FrameCodes {
+  long code[NUM_ZIP_CHANNELS];
+};
+
+static std::vector<FrameCodes> frameCodes(const std::vector<AlphaCode> *codeSequences, size_t &stopIndex1) {
+  std::vector<FrameCodes> frames;
+  size_t lengths[NUM_ZIP_CHANNELS];
+  for (int channel = 0; channel < (int)NUM_ZIP_CHANNELS; channel++) {
+    const std::vector<AlphaCode> &codes = codeSequences[channel];
+    size_t frame = 0;
+    for (size_t k = 0; k < codes.size(); k++) {
+      AlphaCode c = codes[k];
+      if (c == CODE_STOP) {
+        if (channel == 1) stopIndex1 = k;
+        break;
+      }
+      if (frames.size() <= frame) {
+        FrameCodes fc;
+        for (auto &x : fc.code) x = -1;
+        frames.resize(frame + 1, fc);
+      }
+      frames[frame].code[channel] = k;
+      frame += GET_CODE_TYPE(c) == CODE_TYPE::SUSTAIN ? GET_CODE_WRITE_DURATION(c) + 1 : 1;
+    }
+    lengths[channel] = frame;
+  }
+  if (lengths[0] != lengths[1]) {
+    logW("tiazip: channels are %d and %d frames long", lengths[0], lengths[1]);
+  }
+  size_t n = lengths[0] > lengths[1] ? lengths[0] : lengths[1];
+  FrameCodes fc;
+  for (auto &x : fc.code) x = -1;
+  frames.resize(n, fc);
+  return frames;
+}
+
+// one channel's modelled cycles in a frame of a subsong (loop: the loop frame)
+struct FrameCycles {
+  double channel[NUM_ZIP_CHANNELS];
+  double boundary[NUM_ZIP_CHANNELS]; // the part a protected code would save
+  long protectCode[NUM_ZIP_CHANNELS]; // the leftmost code to protect for that, or -1
+  double both;
+};
+
+size_t DivExportTIAZip::applyCycleLimit(String &report) {
+  double budget = cycleWeights["budget"];
+  double margin = cycleWeights.count("margin") ? cycleWeights["margin"] : 0;
+  double gap = cycleWeights.count("gap") ? cycleWeights["gap"] : 0;
+  size_t added = 0, over = 0, stuck = 0;
+  double worst = 0;
+  for (size_t subsong = 0; subsong < e->song.subsong.size(); subsong++) {
+    size_t base = subsong * NUM_ZIP_CHANNELS;
+    size_t stop1 = 0;
+    std::vector<FrameCodes> frames = frameCodes(&codeSequences[base], stop1);
+    for (size_t f = 0; f <= frames.size(); f++) {
+      bool loop = f == frames.size();
+      FrameCycles fc;
+      fc.both = gap;
+      for (int channel = 0; channel < (int)NUM_ZIP_CHANNELS; channel++) {
+        size_t si = base + channel;
+        long k = loop ? 0 : frames[f].code[channel];
+        const char *dec = channel ? "c1_dec" : "c0_dec";
+        const char *idle = channel ? "c1_idle" : "c0_idle";
+        fc.boundary[channel] = 0;
+        fc.protectCode[channel] = -1;
+        if (k < 0) {
+          fc.channel[channel] = cycleWeights[idle];
+        } else {
+          fc.channel[channel] = cycleWeights[dec] + opCycles(codeBoundaryOps[si][k]) + opCycles(codeOwnOps[si][k]);
+          if (k > 0) {
+            fc.boundary[channel] = opCycles(codeBoundaryOps[si][k]);
+            fc.protectCode[channel] = copyMaps[si][k - 1];
+          }
+        }
+        if (loop && channel == 1) {
+          // the way to STOP, from the last code
+          fc.channel[channel] += opCycles(codeBoundaryOps[si][stop1]) + opCycles(codeOwnOps[si][stop1]);
+          fc.boundary[channel] = opCycles(codeBoundaryOps[si][stop1]);
+          fc.protectCode[channel] = stop1 > 0 ? (long)copyMaps[si][stop1 - 1] : -1;
+        }
+        fc.both += fc.channel[channel];
+      }
+      if (fc.both > worst) worst = fc.both;
+      double excess = fc.both + margin - budget;
+      if (excess <= 0) continue;
+      over++;
+      // a jump whose code is already protected (by an earlier frame of this round) is gone for free; of the
+      // others, protect one that is enough on its own and breaks the fewest copies, or else both
+      bool any = false;
+      int fresh[2], nfresh = 0;
+      for (int channel = 0; channel < 2; channel++) {
+        long code = fc.protectCode[channel];
+        if (code < 0 || fc.boundary[channel] <= 0) continue;
+        if (protectedCodes[base + channel].count((size_t)code)) {
+          excess -= fc.boundary[channel];
+        } else {
+          fresh[nfresh++] = channel;
+        }
+      }
+      if (excess > 0 && nfresh > 0) {
+        // copies that end on the code (each needs one more branch once it is protected)
+        auto breaks = [&](int channel) {
+          const std::vector<size_t> &cm = copyMaps[base + channel];
+          size_t code = (size_t)fc.protectCode[channel];
+          size_t n = 0;
+          for (size_t j = 0; j < cm.size(); j++) {
+            if (cm[j] == code && (j + 1 >= cm.size() || cm[j + 1] != code + 1)) n++;
+          }
+          return n;
+        };
+        int pick = -1;
+        size_t fewest = SIZE_MAX;
+        for (int j = 0; j < nfresh; j++) {
+          int channel = fresh[j];
+          if (fc.boundary[channel] < excess) continue;
+          size_t n = breaks(channel);
+          if (n < fewest) { fewest = n; pick = channel; }
+        }
+        for (int j = 0; j < nfresh; j++) {
+          int channel = fresh[j];
+          if (pick >= 0 && channel != pick) continue;
+          protectedCodes[base + channel].insert((size_t)fc.protectCode[channel]);
+          added++;
+          any = true;
+        }
+      } else if (excess <= 0) {
+        any = true;
+      }
+      if (!any) {
+        stuck++;
+        logD("tiazip cycle limit: frame %d of subsong %d stays over: %d cycles (ch1 %d, ch0 %d)", f, subsong, (int)fc.both, (int)fc.channel[1], (int)fc.channel[0]);
+      }
+    }
+  }
+  size_t totalProtected = 0;
+  for (auto &p : protectedCodes) totalProtected += p.size();
+  report = fmt::sprintf("worst frame %d cycles (budget %d, margin %d); %d frames over, %d of them cannot be helped; %d codes newly protected, %d in all",
+    (int)worst, (int)budget, (int)margin, over, stuck, added, totalProtected);
+  return added;
+}
+
+void DivExportTIAZip::writeDecodeOpsFile() {
+  bool haveWeights = !cycleWeights.empty();
+  if (!writeDecodeOps && !haveWeights) {
+    return;
+  }
+  SafeWriter *ops = NULL;
+  if (writeDecodeOps) {
+    ops = new SafeWriter;
+    ops->init();
+    ops->writeText("# decode operations per frame and channel (channel 1 is decoded first); the last frame of a subsong is the loop\n");
+    ops->writeText("subsong frame channel code");
+    for (int i = 0; i < NUM_DECODE_OPS; i++) {
+      ops->writeText(fmt::sprintf(" %s", DECODE_OP_NAMES[i]));
+    }
+    ops->writeText("\n");
+  }
+  SafeWriter *cycles = NULL;
+  double budget = 0, margin = 0, gap = 0;
+  if (haveWeights) {
+    budget = cycleWeights["budget"];
+    margin = cycleWeights.count("margin") ? cycleWeights["margin"] : 0;
+    gap = cycleWeights.count("gap") ? cycleWeights["gap"] : 0;
+    cycles = new SafeWriter;
+    cycles->init();
+    cycles->writeText(fmt::sprintf("# modelled decode cycles per frame; budget %d, margin %d\nsubsong frame ch1 ch0 both over\n", (int)budget, (int)margin));
+  }
+  size_t over = 0;
+  double worst = 0, worstLoop = 0;
+  for (size_t subsong = 0; subsong < e->song.subsong.size(); subsong++) {
+    size_t base = subsong * NUM_ZIP_CHANNELS;
+    size_t stop1 = 0;
+    std::vector<FrameCodes> frames = frameCodes(&codeSequences[base], stop1);
+    for (size_t f = 0; f <= frames.size(); f++) {
+      bool loop = f == frames.size();
+      double ch[NUM_ZIP_CHANNELS];
+      for (int channel = NUM_ZIP_CHANNELS - 1; channel >= 0; channel--) {
+        size_t si = base + channel;
+        long k = loop ? 0 : frames[f].code[channel];
+        DecodeOps sum;
+        if (k >= 0) {
+          sum.add(codeBoundaryOps[si][k]);
+          sum.add(codeOwnOps[si][k]);
+        }
+        if (loop && channel == 1) {
+          sum.add(codeBoundaryOps[si][stop1]);
+          sum.add(codeOwnOps[si][stop1]);
+        }
+        if (ops != NULL) {
+          ops->writeText(fmt::sprintf("%d %d %d %d", subsong, f, channel, k));
+          for (int i = 0; i < NUM_DECODE_OPS; i++) {
+            ops->writeText(fmt::sprintf(" %d", sum.n[i]));
+          }
+          ops->writeText("\n");
+        }
+        if (haveWeights) {
+          ch[channel] = (k < 0 ? cycleWeights[channel ? "c1_idle" : "c0_idle"] : cycleWeights[channel ? "c1_dec" : "c0_dec"]) + opCycles(sum);
+        }
+      }
+      if (haveWeights) {
+        double both = ch[1] + gap + ch[0];
+        bool late = both + margin > budget;
+        if (late) over++;
+        if (both > worst) worst = both;
+        if (loop) worstLoop = both;
+        cycles->writeText(fmt::sprintf("%d %d %d %d %d %d\n", subsong, f, (int)ch[1], (int)ch[0], (int)both, late ? 1 : 0));
+      }
+    }
+  }
+  if (ops != NULL) {
+    output.push_back(DivROMExportOutput("Track_ops.txt", ops));
+  }
+  if (cycles != NULL) {
+    output.push_back(DivROMExportOutput("Track_cycles.txt", cycles));
+    logI("tiazip cycles: worst frame %d, loop frame %d, budget %d, margin %d, %d frames over", (int)worst, (int)worstLoop, (int)budget, (int)margin, over);
+  }
+}
+
+// forget everything assembleBitstreams and validateBitstreams made, to encode again
+void DivExportTIAZip::resetEncoding() {
+  dataCommandFrequencyMap.clear();
+  dataCommandCodebook.clear();
+  delete dataCommandCodeTree;
+  dataCommandCodeTree = NULL;
+  dataCommandCodes.clear();
+  trackCommandFrequencyMap.clear();
+  trackCommandCodebook.clear();
+  delete trackCommandTree;
+  trackCommandTree = NULL;
+  trackCommandCodes.clear();
+  controlFrequencyMap.clear();
+  controlCodebook.clear();
+  delete controlTree;
+  controlTree = NULL;
+  controlCodes.clear();
+  volumeFrequencyMap.clear();
+  volumeCodebook.clear();
+  delete volumeTree;
+  volumeTree = NULL;
+  volumeCodes.clear();
+  durationFrequencyMap.clear();
+  durationCodebook.clear();
+  delete durationTree;
+  durationTree = NULL;
+  durationCodes.clear();
+  velocityFrequencyMap.clear();
+  velocityCodebook.clear();
+  delete velocityTree;
+  velocityTree = NULL;
+  velocityCodes.clear();
+  jumpTypeFrequencyMap.clear();
+  jumpTypeCodebook.clear();
+  delete jumpTypeCodeTree;
+  jumpTypeCodeTree = NULL;
+  jumpTypeCodes.clear();
+  initialControlMap.clear();
+  initialFrequencyMap.clear();
+  controlCodeMergeMap.clear();
+  mergedFrequencyMap.clear();
+  mergedFrequencyCodebooks.clear();
+  for (auto &x : mergedFrequencyTrees) delete x.second;
+  mergedFrequencyTrees.clear();
+  mergedFrequencyCodes.clear();
+  mergedControlMap.clear();
+  mergedControlCodebooks.clear();
+  for (auto &x : mergedControlTrees) delete x.second;
+  mergedControlTrees.clear();
+  mergedControlCodes.clear();
+  jumpFrequencyMap.clear();
+  gotoFrequencyMap.clear();
+  jumpTableAddresses.clear();
+  for (auto x : dataStreams) delete x;
+  dataStreams.clear();
+  for (auto x : trackStreams) delete x;
+  trackStreams.clear();
+}
+
+// The player's tables for every codebook, laid out as writeBitstreams writes them (CODEBOOK_FIRST_VALUES and
+// CODEBOOK_LENGTHS are parallel: one label offset indexes both), and for every symbol the cycles of
+// audio_stream_read_symbol from lda #1 to rts, by running its code on the tables. Stream byte loads are left out
+// (OP_HLOAD counts them). A symbol the run does not decode to its own CODES entry gets no cycles, with a warning.
+void DivExportTIAZip::computeHuffmanCycles() {
+  huffmanCycles.clear();
+  struct Book {
+    const HuffmanTree *tree;
+    const std::vector<CodebookEntry> *codebook;
+    const std::map<AlphaCode, std::vector<bool>> *codes;
+  };
+  std::vector<Book> books;
+  books.push_back({dataCommandCodeTree, &dataCommandCodebook, &dataCommandCodes});
+  books.push_back({trackCommandTree, &trackCommandCodebook, &trackCommandCodes});
+  for (auto &x : mergedControlCodebooks) {
+    books.push_back({mergedControlTrees[x.first], &x.second, &mergedControlCodes[x.first]});
+  }
+  for (auto &x : mergedFrequencyCodebooks) {
+    if (compressionLevel > 2 && x.first == 0) {
+      continue; // read as literal bits
+    }
+    books.push_back({mergedFrequencyTrees[x.first], &x.second, &mergedFrequencyCodes[x.first]});
+  }
+  books.push_back({volumeTree, &volumeCodebook, &volumeCodes});
+  books.push_back({durationTree, &durationCodebook, &durationCodes});
+  books.push_back({velocityTree, &velocityCodebook, &velocityCodes});
+  books.push_back({jumpTypeCodeTree, &jumpTypeCodebook, &jumpTypeCodes});
+
+  // the tables, as writeCodebookFirstValues, writeCodebookLengths and the CODES writers make them
+  std::vector<int> first, lengths;
+  std::vector<size_t> base, codesBase;
+  size_t total = 0;
+  for (auto &b : books) {
+    base.push_back(first.size());
+    codesBase.push_back(total);
+    size_t lastHeight = 0;
+    for (auto &entry : *b.codebook) {
+      if (entry.height == lastHeight) continue;
+      String bitcode = "1";
+      auto it = b.codes->find(entry.code);
+      if (it != b.codes->end()) {
+        for (int i = it->second.size(); --i >= 0; ) bitcode += it->second.at(i) ? "1" : "0";
+      }
+      if (lastHeight == 0) {
+        lastHeight = entry.height - 1;
+      } else if (lastHeight == entry.height) {
+        continue;
+      }
+      lastHeight += 1;
+      if (lastHeight < entry.height) {
+        first.push_back(std::stoi(bitcode.substr(0, lastHeight + 1), NULL, 2) & 0xff);
+        lastHeight = entry.height;
+      }
+      first.push_back(std::stoi(bitcode, NULL, 2) & 0xff);
+    }
+    if (lastHeight > 0 && lastHeight < 7) first.push_back(0xff);
+    size_t currentLength = 0;
+    for (auto &entry : *b.codebook) {
+      if (entry.height == 0) continue;
+      if (currentLength == 0) currentLength = entry.height - 1;
+      if (entry.height > currentLength) {
+        currentLength += 1;
+        if (entry.height > currentLength) {
+          lengths.push_back(0);
+          currentLength = entry.height;
+        }
+        lengths.push_back(total & 0xff);
+      }
+      total += 1;
+    }
+    if (currentLength > 0 && currentLength < 7) lengths.push_back(total & 0xff);
+    if (first.size() != lengths.size()) {
+      logW("tiazip: code tables out of step (%d first values, %d lengths)", first.size(), lengths.size());
+      return;
+    }
+  }
+  first.push_back(0xff);
+  lengths.push_back(0xff);
+  first.push_back(0xff);
+  lengths.push_back(0xff);
+
+  for (size_t bi = 0; bi < books.size(); bi++) {
+    auto &b = books[bi];
+    if (b.tree == NULL) continue;
+    auto &cycles = huffmanCycles[b.tree];
+    size_t index = codesBase[bi];
+    for (auto &entry : *b.codebook) {
+      if (entry.height == 0) continue;
+      size_t want = index++;
+      auto it = b.codes->find(entry.code);
+      if (it == b.codes->end()) continue;
+      const std::vector<bool> &bits = it->second;
+      size_t L = bits.size();
+      int A = 1, C = 0, cyc = 2; // lda #1
+      size_t y = base[bi], read = 0;
+      bool ok = true;
+      for (int guard = 0; guard < 64; guard++) {
+        // _symbol_read_next_bit: lsr buf,x / bne (no load)
+        if (read >= L || y + 1 >= first.size()) { ok = false; break; }
+        cyc += 9;
+        C = bits[L - 1 - read] ? 1 : 0;
+        read++;
+        int c7 = A >> 7; A = ((A << 1) | C) & 0xff; C = c7; cyc += 2;          // rol
+        C = A >= first[y]; cyc += 4;                                         // cmp FIRST,y
+        if (!C) { cyc += 3; continue; }                                      // bcc next bit
+        cyc += 2;
+        C = A >> 7; A = (A << 1) & 0xff; cyc += 2;                           // asl
+        bool shift = false;
+        if (C) {
+          cyc += 3;                                                          // bcs read symbol
+        } else {
+          cyc += 2;
+          C = A >= first[y + 1]; cyc += 4;                                   // cmp FIRST+1,y
+          if (C) { cyc += 3; shift = true; } else { cyc += 2; }
+        }
+        if (!shift) {
+          int c0 = A & 1; A = (A >> 1) | (C << 7); C = c0; cyc += 2;         // ror
+          int t = A + lengths[y] + C; A = t & 0xff; C = t > 0xff; cyc += 4;  // adc LENGTHS,y
+          C = 1; cyc += 2;                                                   // sec
+          t = A - first[y] - (1 - C); A = t & 0xff; cyc += 4;                // sbc FIRST,y
+          cyc += 2 + 4 + 6;                                                  // tay, lda CODES,y, rts
+          if ((size_t)A != want || read != L) ok = false;
+          break;
+        }
+        // _symbol_read_next_bit_shift
+        y++; cyc += 2;                                                       // iny
+        int c0 = A & 1; A = (A >> 1) | (C << 7); C = c0; cyc += 2;           // ror
+        C = A >= lengths[y]; cyc += 4;                                       // cmp LENGTHS,y
+        if (C) { cyc += 3; continue; }                                       // bcs next bit
+        cyc += 2;
+        y++; cyc += 2 + 4;                                                   // iny, bit (skips lda #1)
+      }
+      if (ok) {
+        cycles[entry.code] = cyc;
+      } else {
+        logW("tiazip: decode cycles of code %x not worked out", entry.code);
+      }
+    }
+  }
+}
