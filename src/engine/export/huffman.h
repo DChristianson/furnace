@@ -42,12 +42,13 @@ public:
     if (capacity % 64 > 0) {
       elements++;
     }
-    buffer = new uint64_t[elements]; // BUGBUG: zero out?
+    // zeroed: padByteBoundary skips bits without writing them, and they are exported
+    buffer = new uint64_t[elements]();
   }
 
   ~Bitstream() {
     if (buffer != NULL) {
-      delete(buffer);
+      delete[] buffer;
     }
   }
 
