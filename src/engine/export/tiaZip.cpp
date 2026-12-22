@@ -505,8 +505,9 @@ AlphaCode CODE_JUMP(size_t subsong, int channel, size_t targetIndex) {
          targetIndex;
 }
 
+// the target is the 40 bits below the channel (CODE_JUMP): a stream can be longer than 8192 codes before compression
 size_t GET_CODE_JUMP_INDEX(const AlphaCode c) {
-  return c & 0x1fff;
+  return c & 0xffffffffffULL;
 }
 
 CODE_TYPE GET_CODE_TYPE(const AlphaCode code) {
