@@ -330,7 +330,8 @@ void DivExportTIAZip::run() {
   searchSustain = search && conf.getBool("searchSustain", true);
   searchJumpMap = search && conf.getBool("searchJumpMap", true);
   searchAnneal = search && conf.getBool("searchAnneal", true);
-  searchSemantic = search && conf.getBool("searchSemantic", false);
+  searchSemantic = search && conf.getBool("searchSemantic", true);
+  searchSemanticFrom = conf.getInt("searchSemanticFrom", 1);
   searchSkip = search && conf.getBool("searchSkip", true);
   searchSlides = search && conf.getBool("searchSlides", true);
   slideMinSteps = 1;
@@ -4598,10 +4599,11 @@ void DivExportTIAZip::annealCopyMaps() {
       after[k] = cx | fx << 8 | pcx << 16 | pfx << 24;
     }
   }
+  bool semNow = false; // finding 3 in this round
   auto valid = [&](int r, int k) -> bool {
     AlphaCode a = tok[r], b = tok[k];
     if (a == b) return true;
-    if (!searchSemantic) return false;
+    if (!semNow) return false;
     if (GET_CODE_TYPE(a) != CODE_TYPE::WRITE_REGISTERS || GET_CODE_TYPE(b) != CODE_TYPE::WRITE_REGISTERS) return false;
     if (GET_CODE_WRITE_VC(a) != GET_CODE_WRITE_VC(b) || GET_CODE_WRITE_VX(a) != GET_CODE_WRITE_VX(b)) return false;
     bool cc = GET_CODE_WRITE_CC(a), fc = GET_CODE_WRITE_FC(a);
@@ -4613,19 +4615,24 @@ void DivExportTIAZip::annealCopyMaps() {
     return (uint32_t)(cx | fx << 8 | pcx << 16 | pfx << 24) == after[k];
   };
   // share partners: positions whose codes can be equal (same stream; for writes, same registers after)
-  std::map<std::pair<uint64_t, uint64_t>, std::vector<int>> byKey;
+  std::map<std::pair<uint64_t, uint64_t>, std::vector<int>> byKey, bySem;
   for (int k = 0; k < n; k++) {
     AlphaCode c = tok[k];
     std::pair<uint64_t, uint64_t> key((uint64_t)strm[k], c);
-    if (searchSemantic && GET_CODE_TYPE(c) == CODE_TYPE::WRITE_REGISTERS) {
+    byKey[key].push_back(k);
+    if (GET_CODE_TYPE(c) == CODE_TYPE::WRITE_REGISTERS) {
       key.second = ((uint64_t)1 << 63) | ((uint64_t)after[k] << 24) | (GET_CODE_WRITE_VC(c) << 8) | GET_CODE_WRITE_VX(c);
     }
-    byKey[key].push_back(k);
+    bySem[key].push_back(k);
   }
-  std::vector<std::vector<int> *> bucket(n);
+  std::vector<std::vector<int> *> bucketExact(n), bucketSem(n);
   for (auto &x : byKey) {
-    for (int k : x.second) bucket[k] = &x.second;
+    for (int k : x.second) bucketExact[k] = &x.second;
   }
+  for (auto &x : bySem) {
+    for (int k : x.second) bucketSem[k] = &x.second;
+  }
+  std::vector<std::vector<int> *> *bucket = &bucketExact;
 
   // the state
   std::vector<int> c(n);
@@ -4767,7 +4774,7 @@ void DivExportTIAZip::annealCopyMaps() {
   };
 
   // the approximate size in bits of a state
-  std::vector<uint64_t> ed;
+  std::vector<uint64_t> ed, needEdges;
   ed.reserve(n);
   std::vector<int> skipT(n), outdeg(n), nextR(n), jf(n);
   std::vector<double> pos(n);
@@ -4859,6 +4866,42 @@ void DivExportTIAZip::annealCopyMaps() {
         b = e;
       }
       a = b;
+    }
+    if (searchSkip) {
+      // finding 10, as labelCopyMap does it: the pointer goes where returns do not already reach
+      needEdges.clear();
+      for (size_t si = 0; si < numStreams; si++) {
+        int last = -1, mx = -1;
+        for (int k = sBegin[si]; k + 1 < sEnd[si]; k++) {
+          int a = x[k], to = x[k + 1];
+          if (skipT[a] < 0) continue;
+          if (outdeg[a] < 2) {
+            last = a;
+            if (a > mx) mx = a;
+            continue;
+          }
+          if (to == nextR[a]) continue;
+          bool returnable = (last >= 0 && to == nextR[last]) || (returnFF && mx >= 0 && to == nextR[mx]);
+          if (!returnable) needEdges.push_back((uint64_t)a << 32 | (uint32_t)to);
+          if (to == skipT[a] || !returnable) {
+            last = a;
+            if (a > mx) mx = a;
+          }
+        }
+      }
+      std::sort(needEdges.begin(), needEdges.end());
+      for (size_t a = 0; a < needEdges.size(); ) {
+        int k = needEdges[a] >> 32, best = 0, bestTo = -1;
+        size_t b = a;
+        while (b < needEdges.size() && (int)(needEdges[b] >> 32) == k) {
+          size_t e = b;
+          while (e < needEdges.size() && needEdges[e] == needEdges[b]) e++;
+          if ((int)(e - b) > best) { best = e - b; bestTo = (int)(uint32_t)needEdges[b]; }
+          b = e;
+        }
+        if (bestTo >= 0) skipT[k] = bestTo;
+        a = b;
+      }
     }
     double data = 0, track = 0;
     for (size_t si = 0; si < numStreams; si++) {
@@ -5025,6 +5068,8 @@ void DivExportTIAZip::annealCopyMaps() {
   long moves = (long)searchMoves * 1000;
   std::vector<int> d(n), mem;
   for (int round = 0; round < searchRounds; round++) {
+    semNow = searchSemantic && round >= searchSemanticFrom;
+    bucket = semNow ? &bucketSem : &bucketExact;
     // fix the assembly choices for the round
     exact(c, cycleLimit);
     Choices roundChoices = choices();
@@ -5086,7 +5131,7 @@ void DivExportTIAZip::annealCopyMaps() {
       }
       if (u > .12) {
         // share a stretch with another place
-        std::vector<int> &b = *bucket[i];
+        std::vector<int> &b = *(*bucket)[i];
         if (b.size() < 2) continue;
         int j = b[R() % b.size()];
         if (i == j) continue;

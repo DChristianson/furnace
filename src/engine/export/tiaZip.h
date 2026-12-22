@@ -116,6 +116,7 @@ class DivExportTIAZip : public DivROMExport {
   bool searchJumpMap;   // finding 9: jump table entries only where they save bits; index bits chosen by size
   bool searchAnneal;    // finding 1: simulated annealing over which positions share a stored code
   bool searchSemantic;  // finding 3: a stored code may stand in for any code that leaves the same registers
+  int searchSemanticFrom; // finding 3 from this annealing round on
   bool searchSkip;      // finding 10: a branch point's pointer goes where returns do not already reach
   bool searchSlides;    // finding 11: volume slides only for runs long enough, chosen by size
   int slideMinSteps;    // a volume slide needs this many steps (1: every run)
