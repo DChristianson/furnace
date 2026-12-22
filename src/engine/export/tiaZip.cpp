@@ -1326,6 +1326,19 @@ void DivExportTIAZip::rewriteReturns(
   }
 }
 
+// A codebook the player reads through CONTROL_TABLE or CONTROL_FREQUENCY_TABLE (jsr audio_stream_read_symbol) needs
+// codes of 1 bit or more: read_symbol always reads a bit, and a book with no code lengths writes no table entries,
+// so its label is the next book's. A book with one symbol gets a 1-bit code there (a book read by its own macro
+// keeps 0 bits: writeCodebookMacro loads its one symbol with lda #).
+static HuffmanTree *oneBitAtLeast(HuffmanTree *tree, std::vector<CodebookEntry> &codebook) {
+  if (tree == NULL || codebook.size() != 1 || codebook.at(0).height != 0) {
+    return tree;
+  }
+  delete tree;
+  codebook.at(0).height = 1;
+  return buildHuffmanTreeFromCodebook(codebook);
+}
+
 void DivExportTIAZip::assembleBitstreams()
 {
 
@@ -1514,6 +1527,10 @@ void DivExportTIAZip::assembleBitstreams()
   for (auto &x: mergedFrequencyMap) {
     logD("merged frequency tree %d", x.first);
     mergedFrequencyTrees[x.first] = buildHuffmanTree(x.second, maxHuffmanCodes, minWeight, maxBits, 0, mergedFrequencyCodebooks[x.first]);
+    if (mergedFrequencyMap.size() > 1) {
+      // read through CONTROL_FREQUENCY_TABLE
+      mergedFrequencyTrees[x.first] = oneBitAtLeast(mergedFrequencyTrees[x.first], mergedFrequencyCodebooks[x.first]);
+    }
     mergedFrequencyTrees[x.first]->buildIndex(mergedFrequencyCodes[x.first]);
     SHOW_CODEBOOK(mergedFrequencyCodebooks[x.first], mergedFrequencyCodes[x.first], 5, 0);
   }
@@ -1521,6 +1538,10 @@ void DivExportTIAZip::assembleBitstreams()
   for (auto &x: mergedControlMap) {
     logD("merged control tree %d", x.first);
     mergedControlTrees[x.first] = buildHuffmanTree(x.second, maxHuffmanCodes, minWeight, maxBits, 0, mergedControlCodebooks[x.first]);
+    if (mergedControlMap.size() > 1) {
+      // read through CONTROL_TABLE
+      mergedControlTrees[x.first] = oneBitAtLeast(mergedControlTrees[x.first], mergedControlCodebooks[x.first]);
+    }
     mergedControlTrees[x.first]->buildIndex(mergedControlCodes[x.first]);
     SHOW_CODEBOOK(mergedControlCodebooks[x.first], mergedControlCodes[x.first], 5, 0);
   }
