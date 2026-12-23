@@ -18,6 +18,7 @@
  */
 
 #include "registerDump.h"
+#include <math.h>
 
 RegisterDump::RegisterDump(
   DivEngine* e,
@@ -35,11 +36,15 @@ RegisterDump::RegisterDump(
   RowIndex curRowIndex(subsong, 0, 0);
   bool done=false;
   std::map<int, int> currentRegisterValue;
+  TimeMicros lastTickTime = e->getCurTime();
+  float lastTickHz = e->getCurHz();
   while (!done && e->isPlaying()) {
     
     done = e->nextTick(false, true);
     nextTickCount += 1;
     if (done) break;
+    lastTickTime = e->getCurTime();
+    lastTickHz = e->getCurHz();
 
     if (curRowIndex.advance(e->getCurrentSubSong(), e->getOrder(), e->getRow())) {
       // write new row marker
@@ -84,7 +89,17 @@ RegisterDump::RegisterDump(
       registerWrites.clear();
     }
   }
-  // write end of song marker
+  // write end of song marker, at the end of the last tick. A song that loops ends on a tick that advances the time,
+  // but one that stops (a stop effect) ends on a tick that returns before the time moves: the marker would then be at
+  // the time of the last tick, which would get no duration (its registers never played).
+  TimeMicros endTime = e->getCurTime();
+  if (endTime.seconds == lastTickTime.seconds && endTime.micros == lastTickTime.micros && lastTickHz > 0) {
+    endTime.micros += (int)ceil(TICKS_PER_SECOND / lastTickHz);
+    while (endTime.micros >= TICKS_PER_SECOND) {
+      endTime.micros -= TICKS_PER_SECOND;
+      endTime.seconds++;
+    }
+  }
   writes.emplace_back (
     RegisterWrite(
       nextTickCount,
@@ -93,8 +108,8 @@ RegisterDump::RegisterDump(
       e->getRow(),
       -1,
       DivSystem::DIV_SYSTEM_NULL,
-      e->getCurTime().seconds,
-      e->getCurTime().micros,
+      endTime.seconds,
+      endTime.micros,
       e->getCurHz(),
       -1,
       -1

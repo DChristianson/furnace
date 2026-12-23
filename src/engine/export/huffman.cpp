@@ -344,9 +344,9 @@ HuffmanTree *buildHuffmanTree(
 
 HuffmanTree *buildHuffmanTreeFromCodebook(const std::vector<CodebookEntry> &codebook) {
   HuffmanTree* canonicalTree = new HuffmanTree();
-  if (codebook.size() == 1) {
+  if (codebook.size() == 1 && codebook.at(0).height == 0) {
+    // one symbol, no bits (a single code of 1 bit is built below like any other)
     auto &p = codebook.at(0);
-    assert(p.height == 0);
     canonicalTree->setCode(p.code, 0);
     return canonicalTree;
   }
