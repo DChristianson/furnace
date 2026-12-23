@@ -350,15 +350,12 @@ audio_decode_frequency_inner
 
 ; --- Canonical Huffman Decoder ---
 
-_symbol_read_next_bit_shift
-            iny
-            ror ; should restore value
-            cmp CODEBOOK_LENGTHS,y
-            bcs _symbol_read_next_bit
-            iny
-            byte $2c
 audio_stream_read_symbol:
             lda #1
+            byte $2c ; skip iny, ror
+_symbol_read_next_bit_shift
+            iny      ; the next code length's row
+            ror      ; undo the asl (its carry, always 0, is not needed)
 _symbol_read_next_bit
             READ_BIT_SAVE_ACC
             rol 
