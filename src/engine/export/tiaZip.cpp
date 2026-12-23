@@ -3950,7 +3950,7 @@ size_t DivExportTIAZip::computeHuffmanCycles() {
       if (it == b.codes->end()) continue;
       const std::vector<bool> &bits = it->second;
       size_t L = bits.size();
-      int A = 1, C = 0, cyc = 2; // lda #1
+      int A = 1, C = 0, cyc = 2 + 4; // lda #1, bit (skips iny, ror)
       size_t y = base[bi], read = 0;
       bool ok = true;
       for (int guard = 0; guard < 64; guard++) {
@@ -3984,10 +3984,7 @@ size_t DivExportTIAZip::computeHuffmanCycles() {
         // _symbol_read_next_bit_shift
         y++; cyc += 2;                                                       // iny
         int c0 = A & 1; A = (A >> 1) | (C << 7); C = c0; cyc += 2;           // ror
-        C = A >= lengths[y]; cyc += 4;                                       // cmp LENGTHS,y
-        if (C) { cyc += 3; continue; }                                       // bcs next bit
-        cyc += 2;
-        y++; cyc += 2 + 4;                                                   // iny, bit (skips lda #1)
+        continue;                                                            // falls into next bit
       }
       if (ok) {
         cycles[entry.code] = cyc;
